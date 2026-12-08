@@ -6,8 +6,8 @@ import com.inf.noise.util.math.flow.noise.FlowNoise;
 
 /** CWG 特定的梯度表、种子折叠与输出归一化。 */
 public final class CwgNoise {
-    /** 256 行梯度表，每行 4 个分量，只用前三个。构造后只读。 */
-    private static final double[] GRADIENTS = new double[256 * 4];
+    /** 256 行梯度表，每行 4 个分量，只用前三个。构造后只读。精确版复用同一张表。 */
+    public static final double[] GRADIENTS = new double[256 * 4];
 
     static {
         int[] gradX = { 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0 };

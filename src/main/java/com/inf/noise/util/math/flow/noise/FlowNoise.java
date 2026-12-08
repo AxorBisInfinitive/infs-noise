@@ -17,12 +17,13 @@ import java.util.Objects;
  * 算法来源及许可证参见本目录 README.md 和 LICENSE.md。
  */
 public final class FlowNoise {
-    private static final double FOLD_LIMIT = 1073741824.0;
-    private static final int X_NOISE_GEN = 1619;
-    private static final int Y_NOISE_GEN = 31337;
-    private static final int Z_NOISE_GEN = 6971;
-    private static final int SEED_NOISE_GEN = 1013;
-    private static final int SHIFT_NOISE_GEN = 8;
+    // 精确版 ExPrecisionFlowNoise 同包，直接取这六个常量，避免第二份拷贝漂移。
+    static final double FOLD_LIMIT = 1073741824.0;
+    static final int X_NOISE_GEN = 1619;
+    static final int Y_NOISE_GEN = 31337;
+    static final int Z_NOISE_GEN = 6971;
+    static final int SEED_NOISE_GEN = 1013;
+    static final int SHIFT_NOISE_GEN = 8;
 
     /**
      * 统一管理噪声的数学参数。
