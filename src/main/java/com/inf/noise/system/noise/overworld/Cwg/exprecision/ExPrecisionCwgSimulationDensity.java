@@ -205,22 +205,18 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
      * {@code combine} 在 depth 项取遍值域时的区间。
      *
      * <p>
-     * 三个端点各算一次再取小大，这样 volatility 为负数时顺序自动反过来，不必分支。volatility 为零时两个端点重合于
-     * {@code height}：此时 {@code (remaining + depth) * 0} 是零、{@code signum(0)} 也是零，depth 项完全不影响结果。
+     * 两个端点各自调用<b>同一个</b> {@code combine}，不是先算尾项再拼：{@code (x + h) - s} 与
+     * {@code x + (h - s)} 在 1280 位里能差一个 ulp，而那个差足以让区间与真值分居零的两侧。
+     * 由 {@code d -> combine(remaining, d, y)} 对 d 单调（加法与乘法都单调，volatility 为负时反向），两个端点的结果
+     * 因此夹住值域内的一切 d。
+     *
+     * <p>
+     * volatility 为零时两个端点自然都等于 {@code height}：{@code (remaining + d) * 0} 得零、{@code signum(0)} 也是零。
      */
     @Override
     public void combineBounds(Binary1280 remaining, Int1024 y, Binary1280[] out) {
-        Binary1280 yValue = Binary1280.of(y);
-        Binary1280 volatility = farlands$volatility(yValue);
-        if (volatility.compareTo(Binary1280.ZERO) == 0) {
-            out[0] = this.height;
-            out[1] = this.height;
-            return;
-        }
-        Binary1280 sign = farlands$signum(volatility);
-        Binary1280 tail = this.height.subtract(sign.multiply(yValue));
-        Binary1280 atMin = remaining.add(DEPTH_MIN).multiply(volatility).add(tail);
-        Binary1280 atMax = remaining.add(DEPTH_MAX).multiply(volatility).add(tail);
+        Binary1280 atMin = this.combine(remaining, DEPTH_MIN, y);
+        Binary1280 atMax = this.combine(remaining, DEPTH_MAX, y);
         if (atMin.compareTo(atMax) <= 0) {
             out[0] = atMin;
             out[1] = atMax;
