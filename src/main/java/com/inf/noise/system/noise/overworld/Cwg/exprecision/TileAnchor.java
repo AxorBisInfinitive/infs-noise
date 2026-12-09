@@ -123,6 +123,11 @@ final class TileAnchor {
         for (int route = 0; route < noises.length; route++) {
             int start = plan.start(route);
             FrozenPolynomial polynomial = source.of(route, start);
+            // 计划冻结的后缀被编译拒绝时整块作废。没有多项式补这一段后缀，而前缀仍会被冻结起点截断，剩下的区间
+            // 只包住前缀，包络乘 2^-1240 只是舍入余量，包不住被省掉的整个后缀。返回 null 让采样器走会话路径。
+            if (polynomial == null && start < noises[route].flow().parameters().octaves()) {
+                return null;
+            }
             // 没有冻结后缀时整条链都算未揭晓，包络要从第零阶起算。
             int envelopeStart = polynomial == null ? 0 : start;
             Interval53.End envelope = Interval53.of(

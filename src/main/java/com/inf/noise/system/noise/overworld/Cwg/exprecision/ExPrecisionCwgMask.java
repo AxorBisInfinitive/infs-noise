@@ -1,5 +1,6 @@
 package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -163,6 +164,9 @@ final class ExPrecisionCwgMask {
                     if (cellDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
                         continue;
                     }
+                    // 这四槽的槽号是「相对当前 cell 原点」的 XZ 象限，换一个 cell 就不成立：不清空会把上一个 cell
+                    // 的 depth 区间带进来，而 depth 只按 XZ 取值，症状是整格材料判错。
+                    Arrays.fill(depthCorners, null);
                     Int1024 cellX = originX.add(Int1024.of((long) ic * cellWidth));
                     Int1024 cellY = originY.add(Int1024.of((long) jc * cellHeight));
                     Int1024 cellZ = originZ.add(Int1024.of((long) kc * cellWidth));

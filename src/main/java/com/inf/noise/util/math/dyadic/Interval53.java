@@ -273,8 +273,37 @@ public final class Interval53 {
         return value.mantissa() < 0.0 ? value.negate() : value;
     }
 
+    /**
+     * Binary1280 转 dyadic。
+     *
+     * <p>
+     * {@code toBytes()} 给的是 160 字节的**浮点编码**，不是补码整数：1 位符号、28 位偏置指数、1251 位小数。直接交给
+     * {@code new BigInteger(bytes)} 会把 {@code 1.0} 读成约 {@code 1.9999999851 * 2^1277}、把 {@code -0.0} 读成
+     * {@code -2^1279}，而这条转换进入 selector 的钳制门槛、归一化常量与整条密度链。
+     *
+     * <p>
+     * 位段从 {@link Binary1280#FORMAT} 取，不写死数字：precision 含隐含位，所以小数是 {@code precision - 1} 位；指数
+     * 域全零表示次正规数，此时没有隐含位。指数按 {@code max(field, 1) - bias - 小数位数} 折算，与
+     * {@code maxExponent} 的定义一处。
+     *
+     * <p>
+     * 非有限值没有对应的 dyadic，直接抛；调用方在快路径入口先拒，走不到这里。
+     */
     private static Dyadic dyadicOf(Binary1280 value) {
-        // 1280 位值的大端补码直接交给 BigInteger；零与负零都落到 ZERO。
-        return Dyadic.of(new BigInteger(value.toBytes()), 0);
+        if (!value.isFinite()) {
+            throw new ArithmeticException("farlands: non-finite Binary1280 cannot enter a dyadic interval");
+        }
+        byte[] bytes = value.toBytes();
+        int width = bytes.length * 8;
+        int fractionBits = Binary1280.FORMAT.precision() - 1;
+        int fieldBits = width - 1 - fractionBits;
+        int bias = Binary1280.FORMAT.maxExponent();
+        BigInteger raw = new BigInteger(1, bytes);
+        boolean negative = raw.testBit(width - 1);
+        long field = raw.shiftRight(fractionBits).longValue() & ((1L << fieldBits) - 1L);
+        BigInteger fraction = raw.and(BigInteger.ONE.shiftLeft(fractionBits).subtract(BigInteger.ONE));
+        BigInteger mantissa = field == 0L ? fraction : fraction.setBit(fractionBits);
+        int exponent = (int) (Math.max(field, 1L) - (long) bias - (long) fractionBits);
+        return Dyadic.of(negative ? mantissa.negate() : mantissa, exponent);
     }
 }

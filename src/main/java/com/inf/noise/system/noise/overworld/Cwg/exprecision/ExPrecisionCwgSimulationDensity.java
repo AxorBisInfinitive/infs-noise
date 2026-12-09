@@ -470,12 +470,40 @@ public final class ExPrecisionCwgSimulationDensity
                 || !farlands$inProofDomain(this.high) || !farlands$inProofDomain(this.depth)) {
             return false;
         }
+        // 参数由用户填，界面上不校验有限性。非有限项会让区间的解码抛出，所以整段退回会话路径。
+        if (!this.farlands$allFinite()) {
+            return false;
+        }
         ExPrecisionCwgMask current = this.mask;
         if (current == null) {
             current = new ExPrecisionCwgMask(this);
             this.mask = current;
         }
         return current.mask(originX, originY, originZ, cellWidth, cellHeight, decided, solid);
+    }
+
+    /**
+     * 所有会被转成区间的常量是否都是有限值。
+     *
+     * <p>
+     * 判据覆盖 13 个算子参数、两条由常量派生出来的基线，以及四路归一化常数。区间层的解码只接受有限 Binary1280，
+     * 而 {@code SystemParamSpec.ofDouble} 不拒 {@code Infinity} 与 {@code NaN}，所以这道门放在这里而不是构造期：
+     * 构造期抛会让那个世界直接起不来。
+     */
+    private boolean farlands$allFinite() {
+        if (!this.height.isFinite() || !this.variation.isFinite()) {
+            return false;
+        }
+        ExOps values = this.ops;
+        return values.selectorFactor().isFinite() && values.selectorOffset().isFinite()
+                && values.lowFactor().isFinite() && values.lowOffset().isFinite()
+                && values.highFactor().isFinite() && values.highOffset().isFinite()
+                && values.depthFactor().isFinite() && values.depthOffset().isFinite()
+                && values.heightFactor().isFinite() && values.heightOffset().isFinite()
+                && values.heightVariationFactor().isFinite() && values.heightVariationOffset().isFinite()
+                && values.specialHeightVariationFactor().isFinite()
+                && this.selector.normalization().isFinite() && this.low.normalization().isFinite()
+                && this.high.normalization().isFinite() && this.depth.normalization().isFinite();
     }
 
     @Override
