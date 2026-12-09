@@ -21,9 +21,20 @@ public final class ExPrecisionCwgNoise {
     /** 与 {@link CwgNoise#GRADIENTS} 同源同值，只换了类型。 */
     private static final Binary1280[] GRADIENTS = farlands$gradients();
 
+    /** 频率指数的二分区间。频率是正有限 double，指数必在 1024 以内；坐标与 30 阶缩放另有上限，见 {@link #frequencyBits}。 */
+    private static final int MIN_EXPONENT = -1100;
+
+    private static final int MAX_EXPONENT = 2100;
+
+    /** 三个轴频率的 {@code ceil(log2|f|)}，每个噪声算一次，与角点无关。 */
+    record AxisBits(int x, int y, int z) {
+    }
+
     private final ExPrecisionFlowNoise noise;
 
     private final Binary1280 normalization;
+
+    private final AxisBits frequencyBits;
 
     public ExPrecisionCwgNoise(double frequencyX, double frequencyY, double frequencyZ, int octaves, int seed,
             boolean foldCoordinates) {
@@ -32,6 +43,42 @@ public final class ExPrecisionCwgNoise {
                         Binary1280.of(frequencyZ), octaves, seed, foldCoordinates,
                         Binary1280.of(0.5), Binary1280.of(2.0), Binary1280.of(1.0), Binary1280.of(0.5)));
         this.normalization = Binary1280.of(2.0 / com.inf.noise.util.math.flow.noise.FlowNoise.maxValue(octaves, 0.5));
+        this.frequencyBits = new AxisBits(farlands$ceilLog2(frequencyX), farlands$ceilLog2(frequencyY),
+                farlands$ceilLog2(frequencyZ));
+    }
+
+    /**
+     * 三个轴频率的指数上界，供区间上界按因子相加。
+     *
+     * <p>
+     * 上界的形式是 {@code |x·f·2^k| < 2^(cb + fb + k)}，所以频率这一格只要一个整数指数。它随噪声固定，不随角点变，
+     * 所以在这里算一次。零频率返回 {@link #MIN_EXPONENT}，那只表示「上界极松」，不表示会出错。
+     */
+    AxisBits frequencyBits() {
+        return this.frequencyBits;
+    }
+
+    /** 最小整数 {@code e} 使 {@code |value| <= 2^e}。只在构造期调用，二分约十二次比较。 */
+    private static int farlands$ceilLog2(double value) {
+        Binary1280 magnitude = Binary1280.abs(Binary1280.of(value));
+        if (magnitude.compareTo(Binary1280.scalb(Binary1280.ONE, (long) MIN_EXPONENT)) <= 0) {
+            return MIN_EXPONENT;
+        }
+        if (magnitude.compareTo(Binary1280.scalb(Binary1280.ONE, (long) MAX_EXPONENT)) > 0) {
+            // 证明域之外。openSession 会先拒掉这类参数，走不到这里。
+            return MAX_EXPONENT;
+        }
+        int low = MIN_EXPONENT;
+        int high = MAX_EXPONENT;
+        while (low + 1 < high) {
+            int middle = (low + high) / 2;
+            if (magnitude.compareTo(Binary1280.scalb(Binary1280.ONE, (long) middle)) <= 0) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        return high;
     }
 
     /** 种子折叠，沿用 {@link CwgNoise#foldSeed}，不写第二份。 */

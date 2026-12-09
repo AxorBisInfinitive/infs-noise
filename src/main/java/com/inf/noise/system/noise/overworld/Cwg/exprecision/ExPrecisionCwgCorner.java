@@ -173,15 +173,19 @@ final class ExPrecisionCwgCorner {
      * 精确值，按角点缓存。
      *
      * <p>
-     * 三路补齐之后走密度里唯一一份混合算式，所以与 {@code computeExact} 逐位相同是结构性质：同一份代码、同一串运算
-     * 顺序，只是三个入参的来源不同。补齐过程中已揭晓的阶不重算。
+     * 三路补齐之后走密度里唯一一份混合算式与唯一一份 depth 变换，所以与 {@code computeExact} 逐位相同是结构性质：
+     * 同一份代码、同一串运算顺序，只是入参的来源不同。补齐过程中已揭晓的阶不重算。
+     *
+     * <p>
+     * depth 那一路必须过 {@code separableOf}。它的产出是变换后的项，{@code combine} 要的就是那个；直接传原始归一化
+     * 噪声会静默跳过因子、分支与钳制。
      */
     Binary1280 exact() {
         if (this.exactValue == null) {
             this.exactValue = this.density.combine(
                     this.density.remainingOf(this.selector::completedNormalized,
                             this.low::completedNormalized, this.high::completedNormalized),
-                    this.depth.completedNormalized(), this.y);
+                    this.density.separableOf(this.depth.completedNormalized()), this.y);
         }
         return this.exactValue;
     }

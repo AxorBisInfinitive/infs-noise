@@ -143,11 +143,24 @@ public final class ExPrecisionCwgSimulationDensity
      *
      * <p>
      * depth 噪声的竖直频率为零，取 {@code Int1024.ZERO} 作 y 只是为了让接口成形，它不参与任何运算。
+     *
+     * <p>
+     * 入参是原始归一化噪声，变换全在 {@link #separableOf} 里。
      */
     @Override
     public Binary1280 computeSeparable(Int1024 x, Int1024 z) {
-        Binary1280 value = this.depth.normalized(x, Int1024.ZERO, z).multiply(this.ops.depthFactor())
-                .add(this.ops.depthOffset());
+        return separableOf(this.depth.normalized(x, Int1024.ZERO, z));
+    }
+
+    /**
+     * depth 项的全部变换，唯一实现处。入参是原始归一化噪声，不是变换后的值。
+     *
+     * <p>
+     * {@link #combine} 的第二个形参要的是本方法的产出。曾经有第二个调用点把原始噪声直接当变换后的值传进去，整条 depth
+     * 链因此被跳过；把变换收在这里之后，这条链只有一个入口，另一个调用点想绕也绕不开。
+     */
+    Binary1280 separableOf(Binary1280 normalizedDepth) {
+        Binary1280 value = normalizedDepth.multiply(this.ops.depthFactor()).add(this.ops.depthOffset());
         if (value.compareTo(Binary1280.ZERO) < 0) {
             value = value.multiply(NEGATIVE_THREE_TENTHS);
         }
@@ -287,6 +300,14 @@ public final class ExPrecisionCwgSimulationDensity
         Binary1280 normalized();
     }
 
+    /**
+     * 合成最终密度。
+     *
+     * <p>
+     * {@code remaining} 是 {@link #remainingOf} 的产出，{@code separable} 必须是 {@link #separableOf} 或
+     * {@link #computeSeparable} 的产出，也就是<b>已经变换完</b>的 depth 项。传原始归一化噪声进来不会报错，只会静默
+     * 跳过整条 depth 链。
+     */
     @Override
     public Binary1280 combine(Binary1280 remaining, Binary1280 separable, Int1024 y) {
         Binary1280 yValue = Binary1280.of(y);
