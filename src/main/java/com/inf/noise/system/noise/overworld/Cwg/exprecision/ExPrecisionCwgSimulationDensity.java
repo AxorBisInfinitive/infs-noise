@@ -1,6 +1,8 @@
 package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import com.inf.farlands.simulation.int1024.noise.Density;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionDensity;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionSession;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSeparableDensity;
 import com.inf.noise.system.noise.overworld.Cwg.CwgDensity;
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
@@ -36,7 +38,8 @@ import love.crysh.long2.ints.Int1024;
  * <p>
  * 无状态：字段构造后只读，实例被多个填充任务共享。
  */
-public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparableDensity {
+public final class ExPrecisionCwgSimulationDensity
+        implements ExPrecisionSeparableDensity, ExPrecisionSectionDensity {
 
     private static final Binary1280 NEGATIVE_THREE_TENTHS = Binary1280.of(-0.3);
 
@@ -73,8 +76,8 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
     /** 与 double 版的 {@code minValue}/{@code maxValue} 同值，避免桥接处变成无穷。 */
     private static final Binary1280 BOUND = Binary1280.of(1.0E300);
 
-    /** 密度链的算子参数，与 {@link CwgDensity.Ops} 逐项对应，构造时一次转换。 */
-    private record ExOps(Binary1280 selectorFactor, Binary1280 selectorOffset, Binary1280 lowFactor,
+    /** 密度链的算子参数，与 {@link CwgDensity.Ops} 逐项对应，构造时一次转换。会话与本类共用同一份。 */
+    record ExOps(Binary1280 selectorFactor, Binary1280 selectorOffset, Binary1280 lowFactor,
             Binary1280 lowOffset, Binary1280 highFactor, Binary1280 highOffset, Binary1280 depthFactor,
             Binary1280 depthOffset, Binary1280 heightFactor, Binary1280 heightOffset,
             Binary1280 heightVariationFactor, Binary1280 heightVariationOffset,
@@ -150,6 +153,16 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
         }
         value = value.multiply(THREE).subtract(TWO);
         value = farlands$clamp(value, NEGATIVE_TWO, Binary1280.ONE);
+        return depthTail(value);
+    }
+
+    /**
+     * 钳到 {@code [-2, 1]} 之后的尾部：负支除 {@code 2*2*1.4}、正支除 {@code 8}、零不动，再乘 {@code 0.2*17/64}。
+     *
+     * <p>
+     * 逐段单调递增，所以渐进会话可以直接把它作用在区间两个端点上，不需要另写一份算式。
+     */
+    Binary1280 depthTail(Binary1280 value) {
         if (value.compareTo(Binary1280.ZERO) < 0) {
             value = value.divide(NEGATIVE_DEPTH_DIVISOR);
         } else if (value.compareTo(Binary1280.ZERO) > 0) {
@@ -158,38 +171,120 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
         return value.multiply(DEPTH_SCALE);
     }
 
+    /** 算子参数，供角点按源码顺序做区间传播。 */
+    ExOps ops() {
+        return this.ops;
+    }
+
+    ExPrecisionCwgNoise selectorNoise() {
+        return this.selector;
+    }
+
+    ExPrecisionCwgNoise lowNoise() {
+        return this.low;
+    }
+
+    ExPrecisionCwgNoise highNoise() {
+        return this.high;
+    }
+
+    ExPrecisionCwgNoise depthNoise() {
+        return this.depth;
+    }
+
+    /**
+     * 为一个 section 打开渐进会话。
+     *
+     * <p>
+     * 参数超出本实现的证明域时返回 {@code null}，采样器随即走原来的两档：折叠开启、阶数不在 1 到 30、任一路频率非有限，
+     * 三条都拒绝。折叠被拒绝是因为首版只在未折叠坐标上给出了界，折叠之后必须重新定界。
+     */
+    @Override
+    public ExPrecisionSectionSession openSession(Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight) {
+        if (!farlands$inProofDomain(this.selector) || !farlands$inProofDomain(this.low)
+                || !farlands$inProofDomain(this.high) || !farlands$inProofDomain(this.depth)) {
+            return null;
+        }
+        return new ExPrecisionCwgSectionSession(this, originX, originY, originZ, cellWidth, cellHeight);
+    }
+
+    /** 单路噪声是否落在证明域内。 */
+    private static boolean farlands$inProofDomain(ExPrecisionCwgNoise noise) {
+        ExPrecisionFlowNoise.Parameters parameters = noise.flow().parameters();
+        if (parameters.foldCoordinates()) {
+            return false;
+        }
+        if (parameters.octaves() < 1 || parameters.octaves() > 30) {
+            return false;
+        }
+        return parameters.frequencyX().isFinite() && parameters.frequencyY().isFinite()
+                && parameters.frequencyZ().isFinite();
+    }
+
     /**
      * 除 depth 项以外的全部内容，即 {@code low} 与 {@code high} 按 selector 的混合。
      *
      * <p>
-     * selector 先被 clamp 到 [0, 1]。落在两个端点时只算需要的那一条：{@code s == 0} 严格等价，{@code s == 1} 差一个
-     * ulp，理由见类注释。
+     * 三个归一化值按 {@link NormalizedSource} 延迟取：selector 落在端点时只算需要的那一条，十六阶的另一条一次不算。
+     * low 与 high 频率、阶数全同时共用一份前奏。
      */
     @Override
     public Binary1280 computeRemaining(Int1024 x, Int1024 y, Int1024 z) {
+        Binary1280[] shared = new Binary1280[2];
+        return this.remainingOf(() -> this.selector.normalized(x, y, z),
+                () -> {
+                    farlands$pair(x, y, z, shared);
+                    return shared[0];
+                },
+                () -> {
+                    farlands$pair(x, y, z, shared);
+                    return shared[1];
+                });
+    }
+
+    /** low 与 high 的归一化值，共用一次前奏；写进 {@code shared} 后两侧都取它。 */
+    private void farlands$pair(Int1024 x, Int1024 y, Int1024 z, Binary1280[] shared) {
+        if (shared[0] != null) {
+            return;
+        }
+        if (this.sharePrelude) {
+            Binary1280[] pair = ExPrecisionFlowNoise.sampleShared(this.low.flow(), this.high.flow(), x, y, z);
+            shared[0] = this.low.normalize(pair[0]);
+            shared[1] = this.high.normalize(pair[1]);
+        } else {
+            shared[0] = this.low.normalized(x, y, z);
+            shared[1] = this.high.normalized(x, y, z);
+        }
+    }
+
+    /**
+     * 混合的唯一一份算式：clamp selector、按端点短路、内区 {@code L + S * (H - L)}。
+     *
+     * <p>
+     * 精确装配与按坐标求值都调它，所以「两条路径逐位相同」是结构性质，不是被测出来的。三个入参是已经过
+     * {@code normalized} 的值，本方法只做乘因子、加偏移与混合。
+     */
+    Binary1280 remainingOf(NormalizedSource selector, NormalizedSource low, NormalizedSource high) {
         Binary1280 selectorValue = farlands$clamp(
-                this.selector.normalized(x, y, z).multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
+                selector.normalized().multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
                 Binary1280.ZERO, Binary1280.ONE);
         if (selectorValue.compareTo(Binary1280.ZERO) <= 0) {
-            return this.farlands$lowValue(x, y, z);
+            return low.normalized().multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
         }
         if (selectorValue.compareTo(Binary1280.ONE) >= 0) {
-            return this.farlands$highValue(x, y, z);
+            return high.normalized().multiply(this.ops.highFactor()).add(this.ops.highOffset());
         }
-        Binary1280 lowNormalized;
-        Binary1280 highNormalized;
-        if (this.sharePrelude) {
-            // low 与 high 频率、阶数全同，只有种子不同：八度循环、格点、权重共用一份前奏。
-            Binary1280[] pair = ExPrecisionFlowNoise.sampleShared(this.low.flow(), this.high.flow(), x, y, z);
-            lowNormalized = this.low.normalize(pair[0]);
-            highNormalized = this.high.normalize(pair[1]);
-        } else {
-            lowNormalized = this.low.normalized(x, y, z);
-            highNormalized = this.high.normalized(x, y, z);
-        }
-        Binary1280 lowValue = lowNormalized.multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
-        Binary1280 highValue = highNormalized.multiply(this.ops.highFactor()).add(this.ops.highOffset());
+        Binary1280 lowValue = low.normalized().multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
+        Binary1280 highValue = high.normalized().multiply(this.ops.highFactor()).add(this.ops.highOffset());
         return lowValue.add(selectorValue.multiply(highValue.subtract(lowValue)));
+    }
+
+    /** 一路噪声的归一化值来源。存在的理由是让 selector 的两端短路保持惰性。 */
+    @FunctionalInterface
+    interface NormalizedSource {
+
+        Binary1280 normalized();
     }
 
     @Override
@@ -240,14 +335,6 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
     @Override
     public Density mapAll(Visitor visitor) {
         return visitor.apply(this);
-    }
-
-    private Binary1280 farlands$lowValue(Int1024 x, Int1024 y, Int1024 z) {
-        return this.low.normalized(x, y, z).multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
-    }
-
-    private Binary1280 farlands$highValue(Int1024 x, Int1024 y, Int1024 z) {
-        return this.high.normalized(x, y, z).multiply(this.ops.highFactor()).add(this.ops.highOffset());
     }
 
     /**

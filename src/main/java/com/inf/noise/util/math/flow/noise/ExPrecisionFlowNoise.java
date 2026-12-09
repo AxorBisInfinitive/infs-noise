@@ -190,11 +190,61 @@ public final class ExPrecisionFlowNoise {
     }
 
     /**
+     * 单独一阶的乘二后 body，供渐进会话按阶取用。
+     *
+     * <p>
+     * {@code scaled} 必须是该阶已经乘过频率与 {@code lacunarity} 的坐标，并按需折叠好；三个分量顺序是 x、y、z。
+     * 竖直频率为零时走四角点版本，与 {@link #sample} 同一判据。
+     *
+     * <p>
+     * 返回值含 {@code doubledOffset}，收尾的 {@code *0.5} 由调用方在整段和上做一次，与 {@link #sample} 同一口径。
+     * 因此调用方得到的 {@code T[k]} 是 {@code body * 2^-k}，与源码的 {@code block * persistence} 逐位相同。
+     */
+    public Binary1280 octaveBodyFor(Binary1280[] scaled, int octave) {
+        return octaveBodyFor(scaled, octave, null);
+    }
+
+    /**
+     * 同上，前奏写进调用方给的 {@code scratch}，省掉每阶一个持有对象。
+     *
+     * <p>{@code scratch} 为 null 时临时新建一个。同一个 {@code scratch} 不得跨线程共享，也不得在 {@link #sample} 或
+     * {@link #sampleShared} 的循环里复用别人的那一份。
+     */
+    public Binary1280 octaveBodyFor(Binary1280[] scaled, int octave, Octave scratch) {
+        int octaveSeed = this.parameters.seed() + octave;
+        if (this.noVerticalFrequency) {
+            return this.coherentWithoutVertical(scaled[0], scaled[2], octaveSeed);
+        }
+        Octave target = scratch != null ? scratch : new Octave();
+        farlands$prelude(scaled[0], scaled[1], scaled[2], target);
+        return this.farlands$body(target, octaveSeed);
+    }
+
+    /**
+     * 两路同参数、异种子噪声的同一阶，前奏只算一次。
+     *
+     * <p>调用方必须先确认 {@link #sharesPreludeWith} 成立，且两路竖直频率都不为零：四角点路径没有共用前奏，这里不做
+     * 分支，直接各自求值。返回 {@code {left, right}}，顺序与实参一致。
+     */
+    public static Binary1280[] octaveBodiesFor(ExPrecisionFlowNoise left, ExPrecisionFlowNoise right,
+            Binary1280[] scaled, int octave, Octave scratch) {
+        if (left.noVerticalFrequency || right.noVerticalFrequency) {
+            return new Binary1280[] { left.octaveBodyFor(scaled, octave, scratch),
+                    right.octaveBodyFor(scaled, octave, scratch) };
+        }
+        Octave target = scratch != null ? scratch : new Octave();
+        farlands$prelude(scaled[0], scaled[1], scaled[2], target);
+        return new Binary1280[] { left.farlands$body(target, left.parameters.seed() + octave),
+                right.farlands$body(target, right.parameters.seed() + octave) };
+    }
+
+    /**
      * 一阶的前奏：与种子无关，只由缩放后的坐标决定。
      *
-     * <p>做成可变持有对象而不是 record，是为了在八度循环里复用一个实例，不每阶分配。
+     * <p>做成可变持有对象而不是 record，是为了在八度循环里复用一个实例，不每阶分配。字段由 {@link #farlands$prelude}
+     * 写全，{@link #farlands$body} 只读，所以持有者只需保存引用，不需要碰任何字段。
      */
-    private static final class Octave {
+    public static final class Octave {
 
         int x0;
         int x1;
