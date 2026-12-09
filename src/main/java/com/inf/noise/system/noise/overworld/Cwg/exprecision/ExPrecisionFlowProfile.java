@@ -1,6 +1,10 @@
 package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
+import java.util.HashMap;
+import java.util.Map;
+
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
+import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise.AxisSample;
 import love.crysh.long2.binaries.binary1280.Binary1280;
 import love.crysh.long2.ints.Int1024;
 
@@ -42,55 +46,167 @@ final class ExPrecisionFlowProfile {
 
     private static final Binary1280 INT32_MAX = Binary1280.of((double) Integer.MAX_VALUE);
 
-    /** 每阶的缩放后坐标，三轴。 */
-    final Binary1280[][] coordinates;
+    /** 未折叠的段内按轴坐标缓存，同一缓存只服务前奏参数一致的路。 */
+    static final class Axes {
 
-    /** 每阶的区间半径。 */
-    final Binary1280[] bounds;
+        private final ExPrecisionFlowNoise.Parameters parameters;
+        private final ExPrecisionCwgNoise.AxisBits frequencyBits;
+        private final Map<Int1024, Axis> xs = new HashMap<>();
+        private final Map<Int1024, Axis> ys = new HashMap<>();
+        private final Map<Int1024, Axis> zs = new HashMap<>();
+        private final boolean zeroVertical;
+        private final boolean withoutVertical;
 
-    private final int octaves;
+        Axes(ExPrecisionCwgNoise owner) {
+            this.parameters = owner.flow().parameters();
+            this.frequencyBits = owner.frequencyBits();
+            this.zeroVertical = this.parameters.frequencyY().isZero();
+            this.withoutVertical = this.parameters.frequencyY().compareTo(ZERO) == 0;
+        }
 
-    ExPrecisionFlowProfile(ExPrecisionCwgNoise owner, Int1024 x, Int1024 y, Int1024 z) {
-        this(owner, x, y, z, Integer.MAX_VALUE);
+        static Axes[] forDensity(ExPrecisionCwgSimulationDensity density) {
+            ExPrecisionCwgNoise low = density.lowNoise();
+            ExPrecisionCwgNoise high = density.highNoise();
+            Axes lowAxes = new Axes(low);
+            Axes highAxes = low.flow().sharesPreludeWith(high.flow()) ? lowAxes : new Axes(high);
+            return new Axes[] { new Axes(density.selectorNoise()), lowAxes, highAxes,
+                    new Axes(density.depthNoise()) };
+        }
+
+        ExPrecisionFlowProfile profile(Int1024 x, Int1024 y, Int1024 z, int stop) {
+            Axis axisX = this.xs.computeIfAbsent(x, coordinate ->
+                    new Axis(coordinate, this.parameters.frequencyX(), this.frequencyBits.x(), this.parameters));
+            Axis axisY = this.ys.computeIfAbsent(this.zeroVertical ? Int1024.ZERO : y, coordinate ->
+                    new Axis(coordinate, this.zeroVertical ? ZERO : this.parameters.frequencyY(),
+                            this.frequencyBits.y(), this.parameters));
+            Axis axisZ = this.zs.computeIfAbsent(z, coordinate ->
+                    new Axis(coordinate, this.parameters.frequencyZ(), this.frequencyBits.z(), this.parameters));
+            return new ExPrecisionFlowProfile(axisX, axisY, axisZ, Math.min(stop, this.parameters.octaves()),
+                    this.zeroVertical, this.withoutVertical);
+        }
     }
 
-    /**
-     * 只铺前 {@code stop} 阶。
-     *
-     * <p>
-     * 冻结后缀改由多项式算时，前缀只有 {@code [0, stop)}，所以坐标与界的数组也只该铺这么长：冻结起点通常只有二到八阶，
-     * 铺满十六阶等于把省下来的成本又付一遍。
-     */
-    ExPrecisionFlowProfile(ExPrecisionCwgNoise owner, Int1024 x, Int1024 y, Int1024 z, int stop) {
-        ExPrecisionFlowNoise.Parameters parameters = owner.flow().parameters();
-        ExPrecisionCwgNoise.AxisBits frequencyBits = owner.frequencyBits();
-        this.octaves = Math.min(stop, parameters.octaves());
-        boolean withoutVertical = parameters.frequencyY().isZero();
-        this.coordinates = new Binary1280[this.octaves][3];
-        this.bounds = new Binary1280[this.octaves];
-        int coordinateBitsX = farlands$coordinateBits(x);
-        int coordinateBitsY = farlands$coordinateBits(y);
-        int coordinateBitsZ = farlands$coordinateBits(z);
-        Binary1280 scaledX = Binary1280.of(x).multiply(parameters.frequencyX());
-        Binary1280 scaledY = withoutVertical ? ZERO : Binary1280.of(y).multiply(parameters.frequencyY());
-        Binary1280 scaledZ = Binary1280.of(z).multiply(parameters.frequencyZ());
-        for (int k = 0; k < this.octaves; k++) {
-            this.coordinates[k][0] = scaledX;
-            this.coordinates[k][1] = scaledY;
-            this.coordinates[k][2] = scaledZ;
-            // |x·f·2^k| < 2^(cb + fb + k)，三个因子各取自己的指数上界相加，不把缩放后的值转回窄类型。
-            this.bounds[k] = farlands$bound(scaledX, scaledY, scaledZ,
-                    coordinateBitsX + frequencyBits.x() + k,
-                    coordinateBitsY + frequencyBits.y() + k,
-                    coordinateBitsZ + frequencyBits.z() + k, k, withoutVertical);
-            scaledX = scaledX.multiply(parameters.lacunarity());
-            scaledY = scaledY.multiply(parameters.lacunarity());
-            scaledZ = scaledZ.multiply(parameters.lacunarity());
+    private static final class Axis {
+
+        private final Binary1280 lacunarity;
+        private final Binary1280[] scaled;
+        private final int bits;
+        private int lastScaled;
+        private AxisSample[] samples;
+
+        Axis(Int1024 coordinate, Binary1280 frequency, int frequencyBits,
+                ExPrecisionFlowNoise.Parameters parameters) {
+            this.lacunarity = parameters.lacunarity();
+            this.scaled = new Binary1280[parameters.octaves()];
+            this.scaled[0] = Binary1280.of(coordinate).multiply(frequency);
+            this.bits = farlands$coordinateBits(coordinate) + frequencyBits;
         }
+
+        private Binary1280 scaled(int octave) {
+            while (this.lastScaled < octave) {
+                int next = this.lastScaled + 1;
+                this.scaled[next] = this.scaled[this.lastScaled].multiply(this.lacunarity);
+                this.lastScaled = next;
+            }
+            return this.scaled[octave];
+        }
+
+        int log2D(int octave) {
+            return farlands$log2D(this.scaled(octave), this.bits + octave);
+        }
+
+        AxisSample sample(int octave) {
+            if (this.samples == null) {
+                this.samples = new AxisSample[this.scaled.length];
+            }
+            AxisSample sample = this.samples[octave];
+            if (sample == null) {
+                sample = ExPrecisionFlowNoise.prepareAxis(this.scaled(octave));
+                this.samples[octave] = sample;
+            }
+            return sample;
+        }
+    }
+
+    private final Axis x;
+    private final Axis y;
+    private final Axis z;
+    private final int octaves;
+    private final boolean zeroVertical;
+    private final boolean withoutVertical;
+    private SessionBounds sessionBounds;
+
+    record SessionBounds(Binary1280[] radii, Binary1280 low, Binary1280 high) {
+    }
+
+    private ExPrecisionFlowProfile(Axis x, Axis y, Axis z, int octaves, boolean zeroVertical,
+            boolean withoutVertical) {
+        this.x = x;
+        this.y = y;
+        this.z = z;
+        this.octaves = octaves;
+        this.zeroVertical = zeroVertical;
+        this.withoutVertical = withoutVertical;
     }
 
     int octaves() {
         return this.octaves;
+    }
+
+    Binary1280 body(ExPrecisionFlowNoise flow, int octave, ExPrecisionFlowNoise.Octave scratch) {
+        return flow.octaveBodyFor(this.x.sample(octave), this.withoutVertical ? null : this.y.sample(octave),
+                this.z.sample(octave), octave, scratch);
+    }
+
+    Binary1280[] bodies(ExPrecisionFlowNoise left, ExPrecisionFlowNoise right, int octave,
+            ExPrecisionFlowNoise.Octave scratch) {
+        return ExPrecisionFlowNoise.octaveBodiesFor(left, right, this.x.sample(octave),
+                this.withoutVertical ? null : this.y.sample(octave), this.z.sample(octave), octave, scratch);
+    }
+
+    SessionBounds sessionBounds() {
+        if (this.sessionBounds == null) {
+            Binary1280[] radii = new Binary1280[this.octaves];
+            Binary1280[] initial = this.initialBounds(radii);
+            this.sessionBounds = new SessionBounds(radii, initial[0], initial[1]);
+        }
+        return this.sessionBounds;
+    }
+
+    Binary1280[] initialBounds(Binary1280[] terms) {
+        Binary1280 low = ZERO;
+        Binary1280 high = ZERO;
+        for (int octave = 0; octave < this.octaves; octave++) {
+            Binary1280 bound = this.bound(octave);
+            if (terms != null) {
+                terms[octave] = bound;
+            }
+            low = low.subtract(bound);
+            high = high.add(bound);
+        }
+        return new Binary1280[] { low, high };
+    }
+
+    Binary1280 exactPrefix(ExPrecisionFlowNoise flow, ExPrecisionFlowNoise.Octave scratch) {
+        // 原渐进状态按降序算各项，随后按升序累加。直接升序计算保留累加的舍入顺序。
+        Binary1280 sum = ZERO;
+        for (int octave = 0; octave < this.octaves; octave++) {
+            sum = sum.add(weighted(this.body(flow, octave, scratch), octave));
+        }
+        return sum;
+    }
+
+    static Binary1280 weighted(Binary1280 body, int octave) {
+        return body.multiply(Binary1280.scalb(ONE, -(long) octave));
+    }
+
+    private Binary1280 bound(int octave) {
+        int logDx = this.x.log2D(octave);
+        int logDy = this.zeroVertical ? 0 : this.y.log2D(octave);
+        int logDz = this.z.log2D(octave);
+        int exponent = farlands$axisTerm(logDx) + farlands$axisTerm(logDy) + farlands$axisTerm(logDz);
+        int maxLogD = Math.max(Math.max(logDx, logDy), logDz);
+        return Binary1280.scalb(ONE, (long) exponent + maxLogD + 3L - octave);
     }
 
     /**
@@ -107,18 +223,6 @@ final class ExPrecisionFlowProfile {
         }
         int bits = magnitude.bitLength();
         return bits > 1024 ? 1024 : bits;
-    }
-
-    /** 一阶的区间半径。 */
-    private static Binary1280 farlands$bound(Binary1280 scaledX, Binary1280 scaledY, Binary1280 scaledZ,
-            int bitsX, int bitsY, int bitsZ, int octave, boolean withoutVertical) {
-        int logDx = farlands$log2D(scaledX, bitsX);
-        int logDy = withoutVertical ? 0 : farlands$log2D(scaledY, bitsY);
-        int logDz = farlands$log2D(scaledZ, bitsZ);
-        int exponent = farlands$axisTerm(logDx) + farlands$axisTerm(logDy) + farlands$axisTerm(logDz);
-        int maxLogD = Math.max(Math.max(logDx, logDy), logDz);
-        // G = 4 max(D) 贡献 2 + maxLogD，最后那一项 2^(1-k) 同时盖住 persistence 与 doubledOffset 的余量。
-        return Binary1280.scalb(ONE, (long) exponent + (long) maxLogD + 3L - (long) octave);
     }
 
     /** 该轴的 {@code log2(2W)}：int32 内 {@code 2W = 8}，否则 {@code 2W = 32 D^3}。 */

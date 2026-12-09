@@ -130,22 +130,33 @@ public final class ExPrecisionFlowNoise {
 
     /** 未归一化的多八度和，保持 {@code FlowNoise.sample} 的运算顺序，末位因偏移挪位可能不同。 */
     public Binary1280 sample(Int1024 x, Int1024 y, Int1024 z) {
+        return this.sample(x, y, z, this.noVerticalFrequency);
+    }
+
+    /** 单路执行 {@link #sampleShared} 使用的三维前奏，包括竖直频率为零时的旧运算树。 */
+    public Binary1280 sampleWithVerticalPrelude(Int1024 x, Int1024 y, Int1024 z) {
+        return this.sample(x, y, z, false);
+    }
+
+    private Binary1280 sample(Int1024 x, Int1024 y, Int1024 z, boolean withoutVertical) {
         Binary1280 x1 = Binary1280.of(x).multiply(this.parameters.frequencyX());
         Binary1280 z1 = Binary1280.of(z).multiply(this.parameters.frequencyZ());
-        Binary1280 y1 = this.noVerticalFrequency ? Binary1280.ZERO
+        Binary1280 y1 = withoutVertical ? Binary1280.ZERO
                 : Binary1280.of(y).multiply(this.parameters.frequencyY());
         Binary1280 value = Binary1280.ZERO;
         Binary1280 persistence = Binary1280.ONE;
+        Octave scratch = withoutVertical ? null : new Octave();
         for (int octave = 0; octave < this.parameters.octaves(); octave++) {
             Binary1280 nx = this.parameters.foldCoordinates() ? fold(x1) : x1;
             Binary1280 nz = this.parameters.foldCoordinates() ? fold(z1) : z1;
             int octaveSeed = this.parameters.seed() + octave;
             Binary1280 block;
-            if (this.noVerticalFrequency) {
+            if (withoutVertical) {
                 block = coherentWithoutVertical(nx, nz, octaveSeed);
             } else {
                 Binary1280 ny = this.parameters.foldCoordinates() ? fold(y1) : y1;
-                block = coherent(nx, ny, nz, octaveSeed);
+                farlands$prelude(nx, ny, nz, scratch);
+                block = this.farlands$body(scratch, octaveSeed);
             }
             value = value.add(block.multiply(persistence));
             x1 = x1.multiply(this.parameters.lacunarity());
@@ -238,6 +249,42 @@ public final class ExPrecisionFlowNoise {
                 right.farlands$body(target, right.parameters.seed() + octave) };
     }
 
+    /** 同一缩放后轴坐标在任意角点使用的前奏。 */
+    public record AxisSample(int lo, int hi, Binary1280 u0, Binary1280 u1,
+            Binary1280 weight, Binary1280 complement) {
+    }
+
+    public static AxisSample prepareAxis(Binary1280 scaled) {
+        int lo = farlands$lattice(scaled);
+        int hi = lo + 1;
+        Binary1280 u0 = scaled.subtract(Binary1280.of((long) lo));
+        Binary1280 u1 = scaled.subtract(Binary1280.of((long) hi));
+        Binary1280 weight = farlands$sCurve3(u0);
+        return new AxisSample(lo, hi, u0, u1, weight, Binary1280.ONE.subtract(weight));
+    }
+
+    /** 用段内已缓存的前奏执行同一个八度 body。竖直频率为 +0 时 y 不使用。 */
+    public Binary1280 octaveBodyFor(AxisSample x, AxisSample y, AxisSample z, int octave, Octave scratch) {
+        int seed = this.parameters.seed() + octave;
+        if (this.noVerticalFrequency) {
+            return this.bodyWithoutVertical(x, z, seed);
+        }
+        scratch.load(x, y, z);
+        return this.farlands$body(scratch, seed);
+    }
+
+    /** 两路异种子、同前奏参数的求值。 */
+    public static Binary1280[] octaveBodiesFor(ExPrecisionFlowNoise left, ExPrecisionFlowNoise right,
+            AxisSample x, AxisSample y, AxisSample z, int octave, Octave scratch) {
+        if (left.noVerticalFrequency || right.noVerticalFrequency) {
+            return new Binary1280[] { left.octaveBodyFor(x, y, z, octave, scratch),
+                    right.octaveBodyFor(x, y, z, octave, scratch) };
+        }
+        scratch.load(x, y, z);
+        return new Binary1280[] { left.farlands$body(scratch, left.parameters.seed() + octave),
+                right.farlands$body(scratch, right.parameters.seed() + octave) };
+    }
+
     /**
      * 一阶的前奏：与种子无关，只由缩放后的坐标决定。
      *
@@ -264,6 +311,27 @@ public final class ExPrecisionFlowNoise {
         Binary1280 ox;
         Binary1280 oy;
         Binary1280 oz;
+
+        private void load(AxisSample x, AxisSample y, AxisSample z) {
+            this.x0 = x.lo();
+            this.x1 = x.hi();
+            this.y0 = y.lo();
+            this.y1 = y.hi();
+            this.z0 = z.lo();
+            this.z1 = z.hi();
+            this.ux0 = x.u0();
+            this.ux1 = x.u1();
+            this.uy0 = y.u0();
+            this.uy1 = y.u1();
+            this.uz0 = z.u0();
+            this.uz1 = z.u1();
+            this.xs = x.weight();
+            this.ys = y.weight();
+            this.zs = z.weight();
+            this.ox = x.complement();
+            this.oy = y.complement();
+            this.oz = z.complement();
+        }
     }
 
     /** 算一阶的前奏：格点、{@code u}、权重与 {@code 1 - t}。两路同频噪声可以共用这一份。 */
@@ -307,17 +375,6 @@ public final class ExPrecisionFlowNoise {
         ix1 = farlands$lerp(n0, n1, o.xs, o.ox);
         Binary1280 iy1 = farlands$lerp(ix0, ix1, o.ys, o.oy);
         return farlands$lerp(iy0, iy1, o.zs, o.oz).add(this.doubledOffset);
-    }
-
-    /**
-     * 八角点梯度噪声，返回的是真值的两倍，偏移由调用方在末尾加一次。
-     *
-     * <p>{@code u} 每轴只算两次，八个角点共用；{@code 1 - t} 每轴只算一次，七次插值共用。
-     */
-    private Binary1280 coherent(Binary1280 x, Binary1280 y, Binary1280 z, int seed) {
-        Octave octave = new Octave();
-        farlands$prelude(x, y, z, octave);
-        return farlands$body(octave, seed);
     }
 
     /**
@@ -380,26 +437,19 @@ public final class ExPrecisionFlowNoise {
      * 竖直插值也退化成恒等。留下的是 y 索引为 0 的四个角点，逐位与八点版本相同。
      */
     private Binary1280 coherentWithoutVertical(Binary1280 x, Binary1280 z, int seed) {
-        int x0 = farlands$lattice(x);
-        int z0 = farlands$lattice(z);
-        int x1 = x0 + 1;
-        int z1 = z0 + 1;
+        return this.bodyWithoutVertical(prepareAxis(x), prepareAxis(z), seed);
+    }
 
-        Binary1280 ux0 = x.subtract(Binary1280.of((long) x0));
-        Binary1280 ux1 = x.subtract(Binary1280.of((long) x1));
-        Binary1280 uz0 = z.subtract(Binary1280.of((long) z0));
-        Binary1280 uz1 = z.subtract(Binary1280.of((long) z1));
-
-        Binary1280 xs = farlands$sCurve3(ux0);
-        Binary1280 zs = farlands$sCurve3(uz0);
-        Binary1280 ox = Binary1280.ONE.subtract(xs);
-        Binary1280 oz = Binary1280.ONE.subtract(zs);
-
-        Binary1280 ix0 = farlands$lerp(this.doubledGradientWithoutVertical(ux0, uz0, x0, z0, seed),
-                this.doubledGradientWithoutVertical(ux1, uz0, x1, z0, seed), xs, ox);
-        Binary1280 ix1 = farlands$lerp(this.doubledGradientWithoutVertical(ux0, uz1, x0, z1, seed),
-                this.doubledGradientWithoutVertical(ux1, uz1, x1, z1, seed), xs, ox);
-        return farlands$lerp(ix0, ix1, zs, oz).add(this.doubledOffset);
+    private Binary1280 bodyWithoutVertical(AxisSample x, AxisSample z, int seed) {
+        Binary1280 ix0 = farlands$lerp(
+                this.doubledGradientWithoutVertical(x.u0(), z.u0(), x.lo(), z.lo(), seed),
+                this.doubledGradientWithoutVertical(x.u1(), z.u0(), x.hi(), z.lo(), seed),
+                x.weight(), x.complement());
+        Binary1280 ix1 = farlands$lerp(
+                this.doubledGradientWithoutVertical(x.u0(), z.u1(), x.lo(), z.hi(), seed),
+                this.doubledGradientWithoutVertical(x.u1(), z.u1(), x.hi(), z.hi(), seed),
+                x.weight(), x.complement());
+        return farlands$lerp(ix0, ix1, z.weight(), z.complement()).add(this.doubledOffset);
     }
 
     /**

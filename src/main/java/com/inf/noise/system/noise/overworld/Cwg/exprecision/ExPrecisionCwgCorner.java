@@ -79,22 +79,20 @@ final class ExPrecisionCwgCorner {
     private final Binary1280[] scratch = new Binary1280[2];
 
     ExPrecisionCwgCorner(ExPrecisionCwgSimulationDensity density, Int1024 x, Int1024 y, Int1024 z,
-            ExPrecisionFlowProgressive depth) {
+            ExPrecisionFlowProgressive depth, ExPrecisionFlowProfile.Axes[] axes) {
         this.density = density;
         this.x = x;
         this.y = y;
         this.z = z;
         this.depth = depth;
-        this.selector = new ExPrecisionFlowProgressive(density.selectorNoise(), x, y, z);
-        this.sharePrelude = density.lowNoise().flow().sharesPreludeWith(density.highNoise().flow());
-        if (this.sharePrelude) {
-            ExPrecisionFlowProfile profile = new ExPrecisionFlowProfile(density.lowNoise(), x, y, z);
-            this.low = new ExPrecisionFlowProgressive(density.lowNoise(), profile);
-            this.high = new ExPrecisionFlowProgressive(density.highNoise(), profile);
-        } else {
-            this.low = new ExPrecisionFlowProgressive(density.lowNoise(), x, y, z);
-            this.high = new ExPrecisionFlowProgressive(density.highNoise(), x, y, z);
-        }
+        this.selector = new ExPrecisionFlowProgressive(density.selectorNoise(),
+                axes[0].profile(x, y, z, Integer.MAX_VALUE));
+        this.sharePrelude = axes[1] == axes[2];
+        ExPrecisionFlowProfile lowProfile = axes[1].profile(x, y, z, Integer.MAX_VALUE);
+        this.low = new ExPrecisionFlowProgressive(density.lowNoise(), lowProfile);
+        ExPrecisionFlowProfile highProfile = this.sharePrelude ? lowProfile
+                : axes[2].profile(x, y, z, Integer.MAX_VALUE);
+        this.high = new ExPrecisionFlowProgressive(density.highNoise(), highProfile);
         this.branch = UNKNOWN;
     }
 
@@ -145,8 +143,7 @@ final class ExPrecisionCwgCorner {
                 if (this.pairScratch == null) {
                     this.pairScratch = new ExPrecisionFlowNoise.Octave();
                 }
-                Binary1280[] pair = ExPrecisionFlowNoise.octaveBodiesFor(this.low.flow(), this.high.flow(),
-                        this.low.coordinatesOf(lowOctave), lowOctave, this.pairScratch);
+                Binary1280[] pair = this.low.pairedBodies(this.high, lowOctave, this.pairScratch);
                 this.low.revealNext(pair[0]);
                 this.high.revealNext(pair[1]);
                 progress = true;

@@ -2,7 +2,6 @@ package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
 import love.crysh.long2.binaries.binary1280.Binary1280;
-import love.crysh.long2.ints.Int1024;
 
 /**
  * 一路噪声的渐进状态：按阶给出未揭晓项的区间，从最高阶往下揭晓。
@@ -19,8 +18,6 @@ import love.crysh.long2.ints.Int1024;
  */
 final class ExPrecisionFlowProgressive {
 
-    private static final Binary1280 ZERO = Binary1280.ZERO;
-
     private static final Binary1280 HALF = Binary1280.of(0.5);
 
     private final ExPrecisionCwgNoise owner;
@@ -30,7 +27,9 @@ final class ExPrecisionFlowProgressive {
     private final ExPrecisionFlowProfile profile;
 
     /** 已揭晓阶的贡献，未揭晓为 null。 */
-    private final Binary1280[] terms;
+    private Binary1280[] terms;
+
+    private Binary1280[] bounds;
 
     /** 前奏的复用持有对象，第一次揭晓时建。 */
     private ExPrecisionFlowNoise.Octave scratch;
@@ -41,57 +40,42 @@ final class ExPrecisionFlowProgressive {
 
     private Binary1280 highPrefix;
 
-    ExPrecisionFlowProgressive(ExPrecisionCwgNoise owner, Int1024 x, Int1024 y, Int1024 z) {
-        this(owner, new ExPrecisionFlowProfile(owner, x, y, z));
-    }
+    private Binary1280 exactNormalized;
 
     /** 与另一路共用 profile：坐标与区间半径只构造一遍。 */
     ExPrecisionFlowProgressive(ExPrecisionCwgNoise owner, ExPrecisionFlowProfile profile) {
         this.owner = owner;
         this.flow = owner.flow();
         this.profile = profile;
-        this.terms = new Binary1280[profile.octaves()];
-        Binary1280 low = ZERO;
-        Binary1280 high = ZERO;
-        for (int k = 0; k < profile.octaves(); k++) {
-            low = low.subtract(profile.bounds[k]);
-            high = high.add(profile.bounds[k]);
+    }
+
+    private void initializeBounds() {
+        if (this.terms == null) {
+            this.terms = new Binary1280[this.profile.octaves()];
+            ExPrecisionFlowProfile.SessionBounds initial = this.profile.sessionBounds();
+            this.bounds = initial.radii();
+            this.lowPrefix = initial.low();
+            this.highPrefix = initial.high();
         }
-        this.lowPrefix = low;
-        this.highPrefix = high;
-        this.revealed = 0;
-    }
-
-    int octaves() {
-        return this.profile.octaves();
-    }
-
-    /** 底层噪声，供两路成对揭晓时比较参数与共用前奏。 */
-    ExPrecisionFlowNoise flow() {
-        return this.flow;
     }
 
     /** 下一个该揭晓的阶号，没有则返回 -1。 */
     int nextOctave() {
-        return this.revealed < this.profile.octaves() ? this.profile.octaves() - 1 - this.revealed : -1;
+        return this.hasUnknown() ? this.profile.octaves() - 1 - this.revealed : -1;
     }
 
-    /** 某一阶的缩放后坐标，三轴。供成对揭晓时共用前奏。 */
-    Binary1280[] coordinatesOf(int octave) {
-        return this.profile.coordinates[octave];
+    Binary1280[] pairedBodies(ExPrecisionFlowProgressive other, int octave, ExPrecisionFlowNoise.Octave scratch) {
+        return this.profile.bodies(this.flow, other.flow, octave, scratch);
     }
 
     boolean hasUnknown() {
-        return this.revealed < this.profile.octaves();
+        return this.exactNormalized == null && this.revealed < this.profile.octaves();
     }
 
     /** 揭晓下一阶，自己算 body。 */
     void revealNext() {
         int octave = nextOctave();
-        if (this.scratch == null) {
-            this.scratch = new ExPrecisionFlowNoise.Octave();
-        }
-        reveal(octave, this.flow.octaveBodyFor(this.profile.coordinates[octave], octave, this.scratch));
+        reveal(octave, this.profile.body(this.flow, octave, scratch()));
     }
 
     /** 揭晓下一阶，body 由调用方给，用于两路共用前奏。 */
@@ -99,15 +83,16 @@ final class ExPrecisionFlowProgressive {
         reveal(nextOctave(), body);
     }
 
-    /** 补齐全部阶。 */
-    void complete() {
-        while (hasUnknown()) {
-            revealNext();
+    private ExPrecisionFlowNoise.Octave scratch() {
+        if (this.scratch == null) {
+            this.scratch = new ExPrecisionFlowNoise.Octave();
         }
+        return this.scratch;
     }
 
     /** 当前区间，写到 {@code out[0]} 与 {@code out[1]}，都是乘二后、未减半的原始和。 */
-    void prefix(Binary1280[] out) {
+    private void prefix(Binary1280[] out) {
+        this.initializeBounds();
         Binary1280 low = this.lowPrefix;
         Binary1280 high = this.highPrefix;
         for (int octave = this.profile.octaves() - this.revealed; octave < this.profile.octaves(); octave++) {
@@ -123,41 +108,48 @@ final class ExPrecisionFlowProgressive {
      * 乘数为正，逐端点映射即可。
      */
     void normalized(Binary1280[] out) {
+        if (this.exactNormalized != null) {
+            out[0] = this.exactNormalized;
+            out[1] = this.exactNormalized;
+            return;
+        }
         prefix(out);
         out[0] = this.owner.normalize(out[0].multiply(HALF));
         out[1] = this.owner.normalize(out[1].multiply(HALF));
     }
 
-    /** 补满之后的点值，供精确装配使用。补满之后区间两端相等。 */
-    Binary1280 completedNormalized() {
-        complete();
-        Binary1280[] out = new Binary1280[2];
-        normalized(out);
-        return out[0];
-    }
-
     /**
-     * 只算到 profile 的长度，把已揭晓项按阶号升序重放，返回<b>乘二后</b>的值。
+     * 按原参考顺序从 +0 累加，已揭晓的高阶项直接复用。
      *
-     * <p>
-     * 与 {@link #prefix} 的差别是不掺未揭晓项的界：这里已经补满，前缀的原始和就该是各项按顺序相加的结果，与
-     * {@code sample} 里那个累加器逐位相同。冻结后缀的贡献由多项式另外加，两者的和再乘二分之一。
+     * <p>会话只接受有限 double 频率、逐阶倍频和至多 30 阶。若某轴在第零阶之后才越过 int32，首次越界时
+     * 缩放后坐标的绝对值小于 2^32，坐标和频率的位长上界最多再放宽两位，所以该轴的 log2D 此时至多为 34。
+     * 已越界的轴每阶的 log2D 至多增加一。于是各轴全程增长至多 63，半径的二次幂指数跨度至多
+     * 3 * (2 + 3 * 63) + 63 + 29 = 665。至多 30 个半径的和及逐项撤销都可精确表示；
+     * 原区间完成时，两个累加器都恰好归零。
      */
-    Binary1280 doubledSum() {
-        complete();
-        Binary1280 sum = ZERO;
-        for (int octave = 0; octave < this.profile.octaves(); octave++) {
-            sum = sum.add(this.terms[octave]);
+    Binary1280 completedNormalized() {
+        if (this.exactNormalized == null) {
+            Binary1280 sum = Binary1280.ZERO;
+            int firstKnown = this.profile.octaves() - this.revealed;
+            for (int octave = 0; octave < firstKnown; octave++) {
+                Binary1280 body = this.profile.body(this.flow, octave, scratch());
+                sum = sum.add(ExPrecisionFlowProfile.weighted(body, octave));
+            }
+            for (int octave = firstKnown; octave < this.profile.octaves(); octave++) {
+                sum = sum.add(this.terms[octave]);
+            }
+            this.exactNormalized = this.owner.normalize(sum.multiply(HALF));
         }
-        return sum;
+        return this.exactNormalized;
     }
 
     /** 落账：乘上该阶的 {@code 2^-k} 再记，然后收缩前缀。 */
     private void reveal(int octave, Binary1280 body) {
+        this.initializeBounds();
         // 与 sample 的 block * persistence 同式：persistence 逐阶乘 0.5，这里用精确的 2^-k，两者逐位相同。
-        this.terms[octave] = body.multiply(Binary1280.scalb(Binary1280.ONE, -(long) octave));
-        this.lowPrefix = this.lowPrefix.add(this.profile.bounds[octave]);
-        this.highPrefix = this.highPrefix.subtract(this.profile.bounds[octave]);
+        this.terms[octave] = ExPrecisionFlowProfile.weighted(body, octave);
+        this.lowPrefix = this.lowPrefix.add(this.bounds[octave]);
+        this.highPrefix = this.highPrefix.subtract(this.bounds[octave]);
         this.revealed++;
     }
 }

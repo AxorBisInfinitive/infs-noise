@@ -99,6 +99,8 @@ final class ExPrecisionCwgMask {
         if (anchor == null) {
             return false;
         }
+        ExPrecisionFlowProfile.Axes[] axes = ExPrecisionFlowProfile.Axes.forDensity(this.density);
+        ExPrecisionFlowNoise.Octave scratch = new ExPrecisionFlowNoise.Octave();
         int cornersX = SECTION_SIZE / cellWidth + 1;
         int cornersY = SECTION_SIZE / cellHeight + 1;
         Interval53.Interval[] corners = new Interval53.Interval[cornersX * cornersY * cornersX];
@@ -109,7 +111,7 @@ final class ExPrecisionCwgMask {
                 Int1024 y = originY.add(Int1024.of((long) j * cellHeight));
                 for (int k = 0; k < cornersX; k++) {
                     Int1024 z = originZ.add(Int1024.of((long) k * cellWidth));
-                    corners[(i * cornersY + j) * cornersX + k] = this.corner(anchor, x, y, z, depthCorners,
+                    corners[(i * cornersY + j) * cornersX + k] = this.corner(anchor, x, y, z, axes, scratch, depthCorners,
                             i * cornersX + k);
                 }
             }
@@ -138,7 +140,7 @@ final class ExPrecisionCwgMask {
             }
         }
         this.retry(originX, originY, originZ, cellWidth, cellHeight, widthFractions, heightFractions,
-                inverseWidth, decided, solid);
+                inverseWidth, axes, scratch, decided, solid);
         return true;
     }
 
@@ -150,6 +152,7 @@ final class ExPrecisionCwgMask {
      */
     private void retry(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
             Interval53.End[] widthFractions, Interval53.End[] heightFractions, Interval53.End inverseWidth,
+            ExPrecisionFlowProfile.Axes[] axes, ExPrecisionFlowNoise.Octave scratch,
             boolean[] decided, boolean[] solid) {
         int size = Math.max(cellWidth, cellHeight);
         if (size >= TileAnchor.TILE) {
@@ -185,7 +188,7 @@ final class ExPrecisionCwgMask {
                             Int1024 y = cellY.add(Int1024.of((long) dj * cellHeight));
                             for (int dk = 0; dk <= 1; dk++) {
                                 Int1024 z = cellZ.add(Int1024.of((long) dk * cellWidth));
-                                corner[(di << 2) | (dj << 1) | dk] = this.corner(anchor, x, y, z, depthCorners,
+                                corner[(di << 2) | (dj << 1) | dk] = this.corner(anchor, x, y, z, axes, scratch, depthCorners,
                                         di * 2 + dk);
                             }
                         }
@@ -256,6 +259,7 @@ final class ExPrecisionCwgMask {
 
     /** 一个角点的最终密度区间。 */
     private Interval53.Interval corner(TileAnchor anchor, Int1024 x, Int1024 y, Int1024 z,
+            ExPrecisionFlowProfile.Axes[] axes, ExPrecisionFlowNoise.Octave scratch,
             Interval53.Interval[] depthCorners, int depthSlot) {
         long dx = x.subtract(anchor.originX()).toLong();
         long dy = y.subtract(anchor.originY()).toLong();
@@ -266,13 +270,13 @@ final class ExPrecisionCwgMask {
                 // depth 的竖直频率为零，同一 (i, k) 上三个 j 同值，只算一次。
                 Interval53.Interval cached = depthCorners[depthSlot];
                 if (cached == null) {
-                    cached = routeInterval(anchor, route, x, y, z, dx, dy, dz);
+                    cached = routeInterval(anchor, route, x, y, z, dx, dy, dz, axes[route], scratch);
                     depthCorners[depthSlot] = cached;
                 }
                 normalized[route] = cached;
                 continue;
             }
-            normalized[route] = routeInterval(anchor, route, x, y, z, dx, dy, dz);
+            normalized[route] = routeInterval(anchor, route, x, y, z, dx, dy, dz, axes[route], scratch);
         }
         Interval53.Interval remaining = this.density.remainingInterval(normalized[0], normalized[1],
                 normalized[2]);
@@ -281,20 +285,19 @@ final class ExPrecisionCwgMask {
     }
 
     /** 一路在某个角点上的归一化区间：前缀加后缀，再按原式的收尾折回。 */
-    private Interval53.Interval routeInterval(TileAnchor anchor, int route, Int1024 x, Int1024 y, Int1024 z, long dx,
-            long dy, long dz) {
+    private Interval53.Interval routeInterval(TileAnchor anchor, int route, Int1024 x, Int1024 y, Int1024 z,
+            long dx, long dy, long dz, ExPrecisionFlowProfile.Axes axes, ExPrecisionFlowNoise.Octave scratch) {
         TileAnchor.Route state = anchor.route(route);
-        ExPrecisionFlowProfile profile = new ExPrecisionFlowProfile(this.routes[route], x, y, z,
-                anchor.start(route));
-        ExPrecisionFlowProgressive progressive = new ExPrecisionFlowProgressive(this.routes[route], profile);
+        int stop = anchor.start(route);
         Interval53.Interval doubled;
         if (state.polynomial() == null) {
-            // 整路没有冻结后缀：用原前缀区间，含未揭晓项的界。
-            Binary1280[] prefix = new Binary1280[2];
-            progressive.prefix(prefix);
+            // 整路未揭晓，只需原会话第一次读取的上下界。
+            Binary1280[] prefix = axes.profile(x, y, z, stop).initialBounds(null);
             doubled = Interval53.between(prefix[0], prefix[1]);
         } else {
-            doubled = Interval53.point(progressive.doubledSum()).add(tail(state, dx, dy, dz));
+            Binary1280 prefix = stop == 0 ? Binary1280.ZERO
+                    : axes.profile(x, y, z, stop).exactPrefix(this.routes[route].flow(), scratch);
+            doubled = Interval53.point(prefix).add(tail(state, dx, dy, dz));
         }
         doubled = doubled.add(treeRounding(doubled, state.envelope()));
         // 乘二分之一回到参考值，再乘归一化系数、减一。

@@ -256,58 +256,59 @@ public final class ExPrecisionCwgSimulationDensity
      * 除 depth 项以外的全部内容，即 {@code low} 与 {@code high} 按 selector 的混合。
      *
      * <p>
-     * 三个归一化值按 {@link NormalizedSource} 延迟取：selector 落在端点时只算需要的那一条，十六阶的另一条一次不算。
-     * low 与 high 频率、阶数全同时共用一份前奏。
+     * selector 落在端点时只算选中的一路；内区且 low 与 high 参数一致时才成对求值。
      */
     @Override
     public Binary1280 computeRemaining(Int1024 x, Int1024 y, Int1024 z) {
-        Binary1280[] shared = new Binary1280[2];
-        return this.remainingOf(() -> this.selector.normalized(x, y, z),
-                () -> {
-                    farlands$pair(x, y, z, shared);
-                    return shared[0];
-                },
-                () -> {
-                    farlands$pair(x, y, z, shared);
-                    return shared[1];
-                });
-    }
-
-    /** low 与 high 的归一化值，共用一次前奏；写进 {@code shared} 后两侧都取它。 */
-    private void farlands$pair(Int1024 x, Int1024 y, Int1024 z, Binary1280[] shared) {
-        if (shared[0] != null) {
-            return;
+        Binary1280 selectorValue = this.selectorOf(this.selector.normalized(x, y, z));
+        if (selectorValue.compareTo(Binary1280.ZERO) <= 0) {
+            return this.lowOf(this.normalizedSide(this.low, x, y, z));
+        }
+        if (selectorValue.compareTo(Binary1280.ONE) >= 0) {
+            return this.highOf(this.normalizedSide(this.high, x, y, z));
         }
         if (this.sharePrelude) {
             Binary1280[] pair = ExPrecisionFlowNoise.sampleShared(this.low.flow(), this.high.flow(), x, y, z);
-            shared[0] = this.low.normalize(pair[0]);
-            shared[1] = this.high.normalize(pair[1]);
-        } else {
-            shared[0] = this.low.normalized(x, y, z);
-            shared[1] = this.high.normalized(x, y, z);
+            return this.mix(selectorValue, this.low.normalize(pair[0]), this.high.normalize(pair[1]));
         }
+        return this.mix(selectorValue, this.low.normalized(x, y, z), this.high.normalized(x, y, z));
     }
 
-    /**
-     * 混合的唯一一份算式：clamp selector、按端点短路、内区 {@code L + S * (H - L)}。
-     *
-     * <p>
-     * 精确装配与按坐标求值都调它，所以「两条路径逐位相同」是结构性质，不是被测出来的。三个入参是已经过
-     * {@code normalized} 的值，本方法只做乘因子、加偏移与混合。
-     */
+    private Binary1280 normalizedSide(ExPrecisionCwgNoise side, Int1024 x, Int1024 y, Int1024 z) {
+        if (this.sharePrelude) {
+            return side.normalize(side.flow().sampleWithVerticalPrelude(x, y, z));
+        }
+        return side.normalized(x, y, z);
+    }
+
     Binary1280 remainingOf(NormalizedSource selector, NormalizedSource low, NormalizedSource high) {
-        Binary1280 selectorValue = farlands$clamp(
-                selector.normalized().multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
-                Binary1280.ZERO, Binary1280.ONE);
+        Binary1280 selectorValue = this.selectorOf(selector.normalized());
         if (selectorValue.compareTo(Binary1280.ZERO) <= 0) {
-            return low.normalized().multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
+            return this.lowOf(low.normalized());
         }
         if (selectorValue.compareTo(Binary1280.ONE) >= 0) {
-            return high.normalized().multiply(this.ops.highFactor()).add(this.ops.highOffset());
+            return this.highOf(high.normalized());
         }
-        Binary1280 lowValue = low.normalized().multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
-        Binary1280 highValue = high.normalized().multiply(this.ops.highFactor()).add(this.ops.highOffset());
-        return lowValue.add(selectorValue.multiply(highValue.subtract(lowValue)));
+        return this.mix(selectorValue, low.normalized(), high.normalized());
+    }
+
+    private Binary1280 selectorOf(Binary1280 normalized) {
+        return farlands$clamp(normalized.multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
+                Binary1280.ZERO, Binary1280.ONE);
+    }
+
+    private Binary1280 lowOf(Binary1280 normalized) {
+        return normalized.multiply(this.ops.lowFactor()).add(this.ops.lowOffset());
+    }
+
+    private Binary1280 highOf(Binary1280 normalized) {
+        return normalized.multiply(this.ops.highFactor()).add(this.ops.highOffset());
+    }
+
+    private Binary1280 mix(Binary1280 selector, Binary1280 low, Binary1280 high) {
+        Binary1280 lowValue = this.lowOf(low);
+        Binary1280 highValue = this.highOf(high);
+        return lowValue.add(selector.multiply(highValue.subtract(lowValue)));
     }
 
     /** 一路噪声的归一化值来源。存在的理由是让 selector 的两端短路保持惰性。 */
