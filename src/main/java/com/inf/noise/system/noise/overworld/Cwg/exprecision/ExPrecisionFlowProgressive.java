@@ -136,6 +136,22 @@ final class ExPrecisionFlowProgressive {
         return out[0];
     }
 
+    /**
+     * 只算到 profile 的长度，把已揭晓项按阶号升序重放，返回<b>乘二后</b>的值。
+     *
+     * <p>
+     * 与 {@link #prefix} 的差别是不掺未揭晓项的界：这里已经补满，前缀的原始和就该是各项按顺序相加的结果，与
+     * {@code sample} 里那个累加器逐位相同。冻结后缀的贡献由多项式另外加，两者的和再乘二分之一。
+     */
+    Binary1280 doubledSum() {
+        complete();
+        Binary1280 sum = ZERO;
+        for (int octave = 0; octave < this.profile.octaves(); octave++) {
+            sum = sum.add(this.terms[octave]);
+        }
+        return sum;
+    }
+
     /** 落账：乘上该阶的 {@code 2^-k} 再记，然后收缩前缀。 */
     private void reveal(int octave, Binary1280 body) {
         // 与 sample 的 block * persistence 同式：persistence 逐阶乘 0.5，这里用精确的 2^-k，两者逐位相同。

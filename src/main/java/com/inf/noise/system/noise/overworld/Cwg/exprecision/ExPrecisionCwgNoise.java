@@ -95,6 +95,11 @@ public final class ExPrecisionCwgNoise {
         return sample.multiply(this.normalization).subtract(Binary1280.ONE);
     }
 
+    /** 归一化系数，恒正。供按区间的消费方把乘数换成外包。 */
+    Binary1280 normalization() {
+        return this.normalization;
+    }
+
     /** 底层噪声，供 {@code ExPrecisionFlowNoise.sampleShared} 判断能否共用前奏。 */
     public ExPrecisionFlowNoise flow() {
         return this.noise;

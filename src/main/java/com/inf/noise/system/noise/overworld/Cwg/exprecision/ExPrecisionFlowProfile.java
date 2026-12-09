@@ -51,9 +51,20 @@ final class ExPrecisionFlowProfile {
     private final int octaves;
 
     ExPrecisionFlowProfile(ExPrecisionCwgNoise owner, Int1024 x, Int1024 y, Int1024 z) {
+        this(owner, x, y, z, Integer.MAX_VALUE);
+    }
+
+    /**
+     * 只铺前 {@code stop} 阶。
+     *
+     * <p>
+     * 冻结后缀改由多项式算时，前缀只有 {@code [0, stop)}，所以坐标与界的数组也只该铺这么长：冻结起点通常只有二到八阶，
+     * 铺满十六阶等于把省下来的成本又付一遍。
+     */
+    ExPrecisionFlowProfile(ExPrecisionCwgNoise owner, Int1024 x, Int1024 y, Int1024 z, int stop) {
         ExPrecisionFlowNoise.Parameters parameters = owner.flow().parameters();
         ExPrecisionCwgNoise.AxisBits frequencyBits = owner.frequencyBits();
-        this.octaves = parameters.octaves();
+        this.octaves = Math.min(stop, parameters.octaves());
         boolean withoutVertical = parameters.frequencyY().isZero();
         this.coordinates = new Binary1280[this.octaves][3];
         this.bounds = new Binary1280[this.octaves];

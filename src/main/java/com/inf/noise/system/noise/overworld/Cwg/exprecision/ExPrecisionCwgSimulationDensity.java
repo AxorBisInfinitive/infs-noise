@@ -1,10 +1,12 @@
 package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import com.inf.farlands.simulation.int1024.noise.Density;
+import com.inf.farlands.simulation.int1024.noise.ExPrecisionMaskDensity;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionDensity;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionSession;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSeparableDensity;
 import com.inf.noise.system.noise.overworld.Cwg.CwgDensity;
+import com.inf.noise.util.math.dyadic.Interval53;
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
 import love.crysh.long2.binaries.binary1280.Binary1280;
 import love.crysh.long2.ints.Int1024;
@@ -39,7 +41,22 @@ import love.crysh.long2.ints.Int1024;
  * 无状态：字段构造后只读，实例被多个填充任务共享。
  */
 public final class ExPrecisionCwgSimulationDensity
-        implements ExPrecisionSeparableDensity, ExPrecisionSectionDensity {
+        implements ExPrecisionSeparableDensity, ExPrecisionSectionDensity, ExPrecisionMaskDensity {
+
+    /** 冻结多项式的掩码入口。首次取用时建，缓存在密度实例上，按世界配置长活。 */
+    private volatile ExPrecisionCwgMask mask;
+
+    /** 负支除数的倒数，供区间版 depth 尾部用；除法只在这里做一次。 */
+    private static final Binary1280 NEGATIVE_DEPTH_RECIPROCAL = Binary1280.ONE
+            .divide(Binary1280.of(2.0 * 2.0 * 1.4));
+
+    private static final Binary1280 EIGHTH = Binary1280.ONE.divide(Binary1280.of(8.0));
+
+    private static final Interval53.Interval ONE_INTERVAL = Interval53.point(Binary1280.ONE);
+
+    private static final Interval53.Interval ZERO_INTERVAL = Interval53.point(Binary1280.ZERO);
+
+    private static final Interval53.Interval NEGATIVE_TWO_INTERVAL = Interval53.point(-2L);
 
     private static final Binary1280 NEGATIVE_THREE_TENTHS = Binary1280.of(-0.3);
 
@@ -323,7 +340,7 @@ public final class ExPrecisionCwgSimulationDensity
      * <p>
      * 两个端点各自调用<b>同一个</b> {@code combine}，不是先算尾项再拼：{@code (x + h) - s} 与
      * {@code x + (h - s)} 在 1280 位里能差一个 ulp，而那个差足以让区间与真值分居零的两侧。
-     * 由 {@code d -> combine(remaining, d, y)} 对 d 单调（加法与乘法都单调，volatility 为负时反向），两个端点的结果
+     * 由 {@code d -> combine(remaining, d, y)} 对 d 单调，加法和乘法都单调，volatility 为负时反向，两个端点的结果
      * 因此夹住值域内的一切 d。
      *
      * <p>
@@ -342,9 +359,127 @@ public final class ExPrecisionCwgSimulationDensity
         }
     }
 
+    // ---- 区间版：供冻结多项式掩码使用，与上面三个点值方法逐句同式 ----
+
+    /** 除 depth 项以外的区间，分支顺序与 {@link #remainingOf} 一致。 */
+    Interval53.Interval remainingInterval(Interval53.Interval selector, Interval53.Interval low,
+            Interval53.Interval high) {
+        Interval53.Interval selectorValue = farlands$clampInterval(
+                selector.multiply(Interval53.spanOf(this.ops.selectorFactor()))
+                        .add(Interval53.spanOf(this.ops.selectorOffset())),
+                ZERO_INTERVAL, ONE_INTERVAL);
+        Interval53.Interval lowValue = low.multiply(Interval53.spanOf(this.ops.lowFactor()))
+                .add(Interval53.spanOf(this.ops.lowOffset()));
+        Interval53.Interval highValue = high.multiply(Interval53.spanOf(this.ops.highFactor()))
+                .add(Interval53.spanOf(this.ops.highOffset()));
+        if (selectorValue.high().signum() <= 0) {
+            return lowValue;
+        }
+        if (selectorValue.low().compareTo(ONE_INTERVAL.low()) >= 0) {
+            return highValue;
+        }
+        Interval53.Interval mixed = lowValue.add(selectorValue.multiply(highValue.subtract(lowValue)));
+        if (selectorValue.low().signum() <= 0) {
+            mixed = mixed.hull(lowValue);
+        }
+        if (selectorValue.high().compareTo(ONE_INTERVAL.low()) >= 0) {
+            mixed = mixed.hull(highValue);
+        }
+        return mixed;
+    }
+
+    /** depth 项的区间：按零分两支、钳制、分段尾部，与 {@link #separableOf} 同序。 */
+    Interval53.Interval separableInterval(Interval53.Interval normalizedDepth) {
+        Interval53.Interval value = normalizedDepth.multiply(Interval53.spanOf(this.ops.depthFactor()))
+                .add(Interval53.spanOf(this.ops.depthOffset()));
+        Interval53.End low = value.low();
+        Interval53.End high = value.high();
+        Interval53.Interval negative = null;
+        Interval53.Interval positive = null;
+        if (low.signum() <= 0) {
+            Interval53.End upper = high.signum() <= 0 ? high : Interval53.End.ZERO;
+            Interval53.End factor = Interval53.spanOf(NEGATIVE_THREE_TENTHS).low();
+            negative = new Interval53.Interval(Interval53.multiply(upper, factor),
+                    Interval53.multiply(low, factor));
+        }
+        if (high.signum() >= 0) {
+            Interval53.End lower = low.signum() >= 0 ? low : Interval53.End.ZERO;
+            positive = new Interval53.Interval(lower, high);
+        }
+        Interval53.Interval combined = negative == null ? positive
+                : positive == null ? negative : negative.hull(positive);
+        combined = farlands$clampInterval(
+                combined.multiply(Interval53.spanOf(THREE)).subtract(Interval53.point(2L)), NEGATIVE_TWO_INTERVAL,
+                ONE_INTERVAL);
+        // 尾部对有序端点单调：负支乘 1/5.6，正支乘 1/8，零不动，再乘 DEPTH_SCALE。
+        Interval53.Interval negativeTail = combined.low().signum() < 0
+                ? new Interval53.Interval(
+                        Interval53.multiply(combined.low(), Interval53.spanOf(NEGATIVE_DEPTH_RECIPROCAL).low()),
+                        Interval53.multiply(combined.high().signum() < 0 ? combined.high() : Interval53.End.ZERO,
+                                Interval53.spanOf(NEGATIVE_DEPTH_RECIPROCAL).high()))
+                : null;
+        Interval53.Interval positiveTail = combined.high().signum() > 0
+                ? new Interval53.Interval(
+                        Interval53.multiply(combined.low().signum() > 0 ? combined.low() : Interval53.End.ZERO,
+                                Interval53.spanOf(EIGHTH).low()),
+                        Interval53.multiply(combined.high(), Interval53.spanOf(EIGHTH).high()))
+                : null;
+        Interval53.Interval tail = negativeTail == null ? positiveTail
+                : positiveTail == null ? negativeTail : negativeTail.hull(positiveTail);
+        if (tail == null) {
+            tail = Interval53.point(Binary1280.ZERO);
+        }
+        return tail.multiply(Interval53.spanOf(DEPTH_SCALE));
+    }
+
+    /** 最终密度的区间，与 {@link #combine} 同式：两对角各算一次再取包。 */
+    Interval53.Interval combineInterval(Interval53.Interval remaining, Interval53.Interval separable, Int1024 y) {
+        Binary1280 yExact = Binary1280.of(y);
+        Binary1280 volatility = farlands$volatility(yExact);
+        Binary1280 sign = farlands$signum(volatility);
+        Interval53.Interval scaled = remaining.add(separable).multiply(Interval53.spanOf(volatility))
+                .add(Interval53.spanOf(this.height));
+        return scaled.subtract(Interval53.spanOf(sign.multiply(yExact)));
+    }
+
+    private static Interval53.Interval farlands$clampInterval(Interval53.Interval value, Interval53.Interval min,
+            Interval53.Interval max) {
+        return new Interval53.Interval(farlands$clampEnd(value.low(), min, max),
+                farlands$clampEnd(value.high(), min, max));
+    }
+
+    private static Interval53.End farlands$clampEnd(Interval53.End value, Interval53.Interval min,
+            Interval53.Interval max) {
+        if (value.compareTo(min.low()) < 0) {
+            return min.low();
+        }
+        return value.compareTo(max.high()) > 0 ? max.high() : value;
+    }
+
+    /**
+     * 渐进会话之上的掩码入口。
+     *
+     * <p>
+     * 证明域与 {@link #openSession} 同一处判断；掩码实现按世界配置缓存在本实例上，因为它的编译缓存与系数都只对本维度
+     * 的选择成立。
+     */
     @Override
-    public Binary1280 minExact() {
-        return BOUND.negate();
+    public boolean mask(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
+            boolean[] decided, boolean[] solid) {
+        if (!farlands$inProofDomain(this.selector) || !farlands$inProofDomain(this.low)
+                || !farlands$inProofDomain(this.high) || !farlands$inProofDomain(this.depth)) {
+            return false;
+        }
+        ExPrecisionCwgMask current = this.mask;
+        if (current == null) {
+            current = new ExPrecisionCwgMask(this);
+            this.mask = current;
+        }
+        return current.mask(originX, originY, originZ, cellWidth, cellHeight, decided, solid);
+    }
+
+    @Override
+    public Binary1280 minExact() {        return BOUND.negate();
     }
 
     @Override

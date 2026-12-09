@@ -328,7 +328,7 @@ public final class ExPrecisionFlowNoise {
      * 先判一次再决定走不走这条路，避免每次重新比较。
      *
      * <p>
-     * 前奏（格点、{@code u}、权重）在 low 与 high 上逐位相同，因为频率与阶数一致；只有梯度哈希随种子不同。这一条
+     * 前奏在 low 与 high 上逐位相同，因为频率与阶数一致；前奏含格点、{@code u} 与权重。只有梯度哈希随种子不同。这一条
      * 省掉 16 个八度的前奏计算。
      */
     public static Binary1280[] sampleShared(ExPrecisionFlowNoise left, ExPrecisionFlowNoise right,
@@ -357,6 +357,18 @@ public final class ExPrecisionFlowNoise {
             persistence = persistence.multiply(parameters.persistence());
         }
         return new Binary1280[] { leftValue.multiply(HALF), rightValue.multiply(HALF) };
+    }
+
+    /**
+     * 该角点在乘二形式下的梯度分量，取值正一、负一与零。
+     *
+     * <p>
+     * 供多项式编译按角点取常数项：冻结之后格点索引固定，梯度只由种子与格点索引定，与坐标无关。哈希与
+     * {@link #doubledGradient} 同式。
+     */
+    public int[] doubledGradients(int seed, int ix, int iy, int iz) {
+        int base = farlands$hashIndex(ix, iy, iz, seed);
+        return new int[] { this.signs[base], this.signs[base + 1], this.signs[base + 2] };
     }
 
     /**
