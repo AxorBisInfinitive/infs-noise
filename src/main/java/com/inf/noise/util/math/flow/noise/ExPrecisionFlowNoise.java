@@ -429,6 +429,20 @@ public final class ExPrecisionFlowNoise {
     }
 
     /**
+     * 同上，结果写进调用方给的三个槽位。
+     *
+     * <p>
+     * 存在的理由是批求值每个角点每阶都要一份，一段两万余次；逐次返回新数组会把这条路径变成分配密集的路径。
+     * 内容与返回数组的版本逐位相同。
+     */
+    public void doubledGradients(int seed, int ix, int iy, int iz, int[] out) {
+        int base = farlands$hashIndex(ix, iy, iz, seed);
+        out[0] = this.signs[base];
+        out[1] = this.signs[base + 1];
+        out[2] = this.signs[base + 2];
+    }
+
+    /**
      * 竖直频率为零时的四角点版本。
      *
      * <p>
