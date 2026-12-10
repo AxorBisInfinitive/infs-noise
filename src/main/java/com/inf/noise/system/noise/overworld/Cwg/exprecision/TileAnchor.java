@@ -48,13 +48,11 @@ final class TileAnchor {
      * {@code 2^-1240 A} 成正比，{@code A} 是后缀的绝对项和。它与端点的相对松弛不是一回事：相消时端点远小于
      * {@code A}，相对松弛盖不住这一项。
      */
-    record Route(FrozenPolynomial polynomial, Interval53.Interval value, Interval53.Interval[] gradient,
+    record Route(int start, FrozenPolynomial polynomial, Interval53.Interval value, Interval53.Interval[] gradient,
             Interval53.End remainder, Interval53.End envelope) {
     }
 
     private final Route[] routes;
-
-    private final FreezePlan plan;
 
     private final Int1024 originX;
 
@@ -64,10 +62,9 @@ final class TileAnchor {
 
     private final int size;
 
-    private TileAnchor(Route[] routes, FreezePlan plan, Int1024 originX, Int1024 originY, Int1024 originZ,
+    private TileAnchor(Route[] routes, Int1024 originX, Int1024 originY, Int1024 originZ,
             int size) {
         this.routes = routes;
-        this.plan = plan;
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;
@@ -76,11 +73,6 @@ final class TileAnchor {
 
     Route route(int index) {
         return this.routes[index];
-    }
-
-    /** 该路的后缀起点，等于阶数表示整路无冻结后缀。 */
-    int start(int route) {
-        return this.plan.start(route);
     }
 
     int size() {
@@ -123,17 +115,12 @@ final class TileAnchor {
         for (int route = 0; route < noises.length; route++) {
             int start = plan.start(route);
             FrozenPolynomial polynomial = source.of(route, start);
-            // 计划冻结的后缀被编译拒绝时整块作废。没有多项式补这一段后缀，而前缀仍会被冻结起点截断，剩下的区间
-            // 只包住前缀，包络乘 2^-1240 只是舍入余量，包不住被省掉的整个后缀。返回 null 让采样器走会话路径。
-            if (polynomial == null && start < noises[route].flow().parameters().octaves()) {
-                return null;
-            }
-            // 没有冻结后缀时整条链都算未揭晓，包络要从第零阶起算。
+            // 编译拒绝时保留该路的全部八度区间，其他路仍可用各自的冻结后缀。
             int envelopeStart = polynomial == null ? 0 : start;
             Interval53.End envelope = Interval53.of(
                     envelope(noises[route], originX, originY, originZ, size, envelopeStart), true);
             if (polynomial == null) {
-                routes[route] = new Route(null, Interval53.point(0L),
+                routes[route] = new Route(noises[route].flow().parameters().octaves(), null, Interval53.point(0L),
                         new Interval53.Interval[] { Interval53.point(0L), Interval53.point(0L),
                                 Interval53.point(0L) },
                         Interval53.End.ZERO, envelope);
@@ -145,10 +132,10 @@ final class TileAnchor {
             for (int axis = 0; axis < 3; axis++) {
                 gradient[axis] = Interval53.point(evaluated[axis + 1]);
             }
-            routes[route] = new Route(polynomial, Interval53.point(evaluated[0]), gradient,
+            routes[route] = new Route(start, polynomial, Interval53.point(evaluated[0]), gradient,
                     Interval53.of(remainder(polynomial, originX, originY, originZ, size), true), envelope);
         }
-        return new TileAnchor(routes, plan, originX, originY, originZ, size);
+        return new TileAnchor(routes, originX, originY, originZ, size);
     }
 
     /** 泰勒余项的上界，逐轴取 {@code M_i = |O_i| + size}，外层再乘 {@code R^2 / 2}。 */

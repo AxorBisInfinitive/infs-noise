@@ -2,7 +2,10 @@ package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import com.inf.noise.util.math.dyadic.Dyadic;
 import com.inf.noise.util.math.dyadic.Interval53;
@@ -47,8 +50,8 @@ final class ExPrecisionCwgMask {
     /** 锚点缓存上限。每块每路约 112 个 dyadic 系数加锚点，量级在百 KB。 */
     private static final int ANCHOR_CAPACITY = 16;
 
-    /** 多项式缓存上限。按 (路, 起点) 登记，超了整表清，命中率不受影响。 */
-    private static final int POLYNOMIAL_CAPACITY = 64;
+    /** 细锚点需要重新求角点区间，每段最多尝试四格。 */
+    private static final int MAX_RETRY_CELLS = 4;
 
     private final ExPrecisionCwgSimulationDensity density;
 
@@ -56,14 +59,17 @@ final class ExPrecisionCwgMask {
 
     private final Interval53.Interval[] normalization;
 
-    private final Map<AnchorKey, TileAnchor> anchors = new ConcurrentHashMap<>();
+    private final ExPrecisionCwgSimulationDensity.IntervalOps intervalOps;
 
-    private final Map<PolynomialKey, FrozenPolynomial> polynomials = new ConcurrentHashMap<>();
+    private final Map<AnchorKey, CompletableFuture<TileAnchor>> anchors = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<AnchorKey> completedAnchors = new ConcurrentLinkedQueue<>();
 
-    private final Map<BasisKey, FrozenPolynomial.WeightBasis> bases = new ConcurrentHashMap<>();
+    // 每个实例的参数固定，键空间受路数和八度数限制。连编译失败也记住。
+    private final Map<PolynomialKey, Optional<FrozenPolynomial>> polynomials = new ConcurrentHashMap<>();
+    private final Map<BasisKey, Optional<FrozenPolynomial.WeightBasis>> bases = new ConcurrentHashMap<>();
 
-    /** 锚点键：块原点加边长。边长进键是因为重试会按格长另建一档。 */
-    private record AnchorKey(Int1024 x, Int1024 y, Int1024 z, int size) {
+    /** 段间共享的整块锚点键。 */
+    private record AnchorKey(Int1024 x, Int1024 y, Int1024 z) {
     }
 
     /** 多项式键：路号加冻结起点。 */
@@ -76,6 +82,7 @@ final class ExPrecisionCwgMask {
 
     ExPrecisionCwgMask(ExPrecisionCwgSimulationDensity density) {
         this.density = density;
+        this.intervalOps = density.intervalOps();
         this.routes = new ExPrecisionCwgNoise[] { density.selectorNoise(), density.lowNoise(),
                 density.highNoise(), density.depthNoise() };
         this.normalization = new Interval53.Interval[this.routes.length];
@@ -85,7 +92,8 @@ final class ExPrecisionCwgMask {
     }
 
     /** 填一段的掩码。任一条件不成立都返回 {@code false}，采样器退回会话路径。 */
-    boolean mask(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
+    boolean mask(ExPrecisionCwgSectionSession session, Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight,
             boolean[] decided, boolean[] solid) {
         // 段外那一圈角点取到 origin + 16；正端回绕时整段退回，否则会取到负端的坐标。
         if (originX.compareTo(LAST_SAFE_ORIGIN) > 0 || originY.compareTo(LAST_SAFE_ORIGIN) > 0
@@ -95,24 +103,19 @@ final class ExPrecisionCwgMask {
         Int1024 tileX = originX.shift(-8).shift(8);
         Int1024 tileY = originY.shift(-8).shift(8);
         Int1024 tileZ = originZ.shift(-8).shift(8);
-        TileAnchor anchor = this.anchor(tileX, tileY, tileZ, TileAnchor.TILE);
+        TileAnchor anchor = this.anchor(tileX, tileY, tileZ);
         if (anchor == null) {
             return false;
         }
-        ExPrecisionFlowProfile.Axes[] axes = ExPrecisionFlowProfile.Axes.forDensity(this.density);
-        ExPrecisionFlowNoise.Octave scratch = new ExPrecisionFlowNoise.Octave();
         int cornersX = SECTION_SIZE / cellWidth + 1;
         int cornersY = SECTION_SIZE / cellHeight + 1;
         Interval53.Interval[] corners = new Interval53.Interval[cornersX * cornersY * cornersX];
         Interval53.Interval[] depthCorners = new Interval53.Interval[cornersX * cornersX];
         for (int i = 0; i < cornersX; i++) {
-            Int1024 x = originX.add(Int1024.of((long) i * cellWidth));
             for (int j = 0; j < cornersY; j++) {
-                Int1024 y = originY.add(Int1024.of((long) j * cellHeight));
                 for (int k = 0; k < cornersX; k++) {
-                    Int1024 z = originZ.add(Int1024.of((long) k * cellWidth));
-                    corners[(i * cornersY + j) * cornersX + k] = this.corner(anchor, x, y, z, axes, scratch, depthCorners,
-                            i * cornersX + k);
+                    corners[session.slot(i, j, k)] = this.corner(anchor, session, i, j, k, depthCorners,
+                            i * cornersX + k, i * cornersX + k);
                 }
             }
         }
@@ -121,13 +124,14 @@ final class ExPrecisionCwgMask {
         Interval53.End inverseWidth = Interval53.of(Dyadic.powerOfTwo(-log2(cellWidth)), false);
         int cellsX = SECTION_SIZE / cellWidth;
         int cellsY = SECTION_SIZE / cellHeight;
+        boolean anyDecided = false;
         for (int jc = 0; jc < cellsY; jc++) {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
                     int baseX = ic * cellWidth;
                     int baseY = jc * cellHeight;
                     int baseZ = kc * cellWidth;
-                    this.interpolateCell(at(corners, ic, jc, kc, cornersY, cornersX),
+                    anyDecided |= this.interpolateCell(at(corners, ic, jc, kc, cornersY, cornersX),
                             at(corners, ic + 1, jc, kc, cornersY, cornersX),
                             at(corners, ic, jc + 1, kc, cornersY, cornersX),
                             at(corners, ic + 1, jc + 1, kc, cornersY, cornersX),
@@ -139,33 +143,39 @@ final class ExPrecisionCwgMask {
                 }
             }
         }
-        this.retry(originX, originY, originZ, cellWidth, cellHeight, widthFractions, heightFractions,
-                inverseWidth, axes, scratch, decided, solid);
+        // 首遍整段无进展时，直接把未决掩码交给采样器补精确值。
+        if (anyDecided) {
+            this.retry(originX, originY, originZ, cellWidth, cellHeight, widthFractions, heightFractions,
+                    inverseWidth, session, decided, solid);
+        }
         return true;
     }
 
     /**
      * 未决格的第二次认证：换成以该格原点为锚点、边长等于格长的块。
      *
-     * <p>臂长从 256 掉到 4 到 16，余项按臂长平方缩小一个数量级以上，而冻结判定在更小的范围上更容易成立。只补首遍
-     * 未决的位置，已决的不重写。
+     * <p>锚点缩小后可收紧余项。预算按尝试次数扣除，构建失败也计入。细锚点只用于本次重试，整块锚点仍供邻段复用。
      */
     private void retry(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
             Interval53.End[] widthFractions, Interval53.End[] heightFractions, Interval53.End inverseWidth,
-            ExPrecisionFlowProfile.Axes[] axes, ExPrecisionFlowNoise.Octave scratch,
-            boolean[] decided, boolean[] solid) {
+            ExPrecisionCwgSectionSession session, boolean[] decided, boolean[] solid) {
         int size = Math.max(cellWidth, cellHeight);
         if (size >= TileAnchor.TILE) {
             return;
         }
         int cellsX = SECTION_SIZE / cellWidth;
         int cellsY = SECTION_SIZE / cellHeight;
+        int budget = MAX_RETRY_CELLS;
         Interval53.Interval[] depthCorners = new Interval53.Interval[4];
+        Interval53.Interval[] corner = new Interval53.Interval[8];
         for (int jc = 0; jc < cellsY; jc++) {
             for (int kc = 0; kc < cellsX; kc++) {
                 for (int ic = 0; ic < cellsX; ic++) {
-                    if (cellDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
+                    if (!partiallyDecided(decided, ic, jc, kc, cellWidth, cellHeight)) {
                         continue;
+                    }
+                    if (budget == 0) {
+                        return;
                     }
                     // 这四槽的槽号是「相对当前 cell 原点」的 XZ 象限，换一个 cell 就不成立：不清空会把上一个 cell
                     // 的 depth 区间带进来，而 depth 只按 XZ 取值，症状是整格材料判错。
@@ -177,19 +187,18 @@ final class ExPrecisionCwgMask {
                             || cellZ.compareTo(LAST_SAFE_ORIGIN) > 0) {
                         continue;
                     }
-                    TileAnchor anchor = this.anchor(cellX, cellY, cellZ, size);
+                    budget--;
+                    TileAnchor anchor = TileAnchor.build(this.routes, cellX, cellY, cellZ, size, this::polynomial);
                     if (anchor == null) {
                         continue;
                     }
-                    Interval53.Interval[] corner = new Interval53.Interval[8];
+                    int cornersX = cellsX + 1;
                     for (int di = 0; di <= 1; di++) {
-                        Int1024 x = cellX.add(Int1024.of((long) di * cellWidth));
                         for (int dj = 0; dj <= 1; dj++) {
-                            Int1024 y = cellY.add(Int1024.of((long) dj * cellHeight));
                             for (int dk = 0; dk <= 1; dk++) {
-                                Int1024 z = cellZ.add(Int1024.of((long) dk * cellWidth));
-                                corner[(di << 2) | (dj << 1) | dk] = this.corner(anchor, x, y, z, axes, scratch, depthCorners,
-                                        di * 2 + dk);
+                                int depthSlot = (ic + di) * cornersX + kc + dk;
+                                corner[(di << 2) | (dj << 1) | dk] = this.corner(anchor, session, ic + di,
+                                        jc + dj, kc + dk, depthCorners, di * 2 + dk, depthSlot);
                             }
                         }
                     }
@@ -201,20 +210,25 @@ final class ExPrecisionCwgMask {
         }
     }
 
-    /** 该格的体素是否全部已决。 */
-    private static boolean cellDecided(boolean[] decided, int ic, int jc, int kc, int cellWidth, int cellHeight) {
+    private static boolean partiallyDecided(boolean[] decided, int ic, int jc, int kc, int cellWidth,
+            int cellHeight) {
+        boolean foundDecided = false;
+        boolean foundUndecided = false;
         for (int ly = 0; ly < cellHeight; ly++) {
             int y = jc * cellHeight + ly;
             for (int lx = 0; lx < cellWidth; lx++) {
                 int x = ic * cellWidth + lx;
                 for (int lz = 0; lz < cellWidth; lz++) {
-                    if (!decided[(x << 8) | (y << 4) | (kc * cellWidth + lz)]) {
-                        return false;
+                    boolean value = decided[(x << 8) | (y << 4) | (kc * cellWidth + lz)];
+                    foundDecided |= value;
+                    foundUndecided |= !value;
+                    if (foundDecided && foundUndecided) {
+                        return true;
                     }
                 }
             }
         }
-        return true;
+        return false;
     }
 
     /**
@@ -222,11 +236,42 @@ final class ExPrecisionCwgMask {
      *
      * <p>Y 级四个差值、X 级两个差值提到循环外，Z 级按已舍入步长递推，与 {@code fillCell} 同形。只写未决位置。
      */
-    private void interpolateCell(Interval53.Interval n000, Interval53.Interval n100, Interval53.Interval n010,
+    private boolean interpolateCell(Interval53.Interval n000, Interval53.Interval n100, Interval53.Interval n010,
             Interval53.Interval n110, Interval53.Interval n001, Interval53.Interval n101, Interval53.Interval n011,
             Interval53.Interval n111, int baseX, int baseY, int baseZ, int cellWidth, int cellHeight,
             Interval53.End[] widthFractions, Interval53.End[] heightFractions, Interval53.End inverseWidth,
             boolean[] decided, boolean[] solid) {
+        // 八角区间都跨材料门槛时，整格先留作未决，省掉宽区间的逐体素传播。
+        if (straddlesThreshold(n000) && straddlesThreshold(n100) && straddlesThreshold(n010)
+                && straddlesThreshold(n110) && straddlesThreshold(n001) && straddlesThreshold(n101)
+                && straddlesThreshold(n011) && straddlesThreshold(n111)) {
+            return false;
+        }
+        // 先用已有的角点包络证明整格同号，省掉整格的区间插值。
+        if ((n000.whollyPositive() && n100.whollyPositive() && n010.whollyPositive() && n110.whollyPositive()
+                && n001.whollyPositive() && n101.whollyPositive() && n011.whollyPositive() && n111.whollyPositive())
+                || (n000.whollyAtOrBelow() && n100.whollyAtOrBelow() && n010.whollyAtOrBelow()
+                        && n110.whollyAtOrBelow() && n001.whollyAtOrBelow() && n101.whollyAtOrBelow()
+                        && n011.whollyAtOrBelow() && n111.whollyAtOrBelow())) {
+            Interval53.Interval hull = n000.hull(n100).hull(n010).hull(n110).hull(n001).hull(n101).hull(n011)
+                    .hull(n111).widenForInterpolation();
+            boolean positive = hull.whollyPositive();
+            if (positive || hull.whollyAtOrBelow()) {
+                for (int lx = 0; lx < cellWidth; lx++) {
+                    for (int ly = 0; ly < cellHeight; ly++) {
+                        int start = ((baseX + lx) << 8) | ((baseY + ly) << 4) | baseZ;
+                        for (int slot = start; slot < start + cellWidth; slot++) {
+                            if (!decided[slot]) {
+                                decided[slot] = true;
+                                solid[slot] = positive;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        boolean anyDecided = false;
         Interval53.Interval deltaXZ00 = n010.subtract(n000);
         Interval53.Interval deltaXZ10 = n110.subtract(n100);
         Interval53.Interval deltaXZ01 = n011.subtract(n001);
@@ -248,120 +293,103 @@ final class ExPrecisionCwgMask {
                 Interval53.Interval step = valueZ1.subtract(valueZ0).multiplyBy(inverseWidth);
                 Interval53.Interval value = valueZ0;
                 for (int lz = 0; lz < cellWidth; lz++) {
-                    write(decided, solid, x, y, baseZ + lz, value);
+                    anyDecided |= write(decided, solid, x, y, baseZ + lz, value);
                     if (lz != cellWidth - 1) {
                         value = value.add(step);
                     }
                 }
             }
         }
+        return anyDecided;
     }
 
-    /** 一个角点的最终密度区间。 */
-    private Interval53.Interval corner(TileAnchor anchor, Int1024 x, Int1024 y, Int1024 z,
-            ExPrecisionFlowProfile.Axes[] axes, ExPrecisionFlowNoise.Octave scratch,
-            Interval53.Interval[] depthCorners, int depthSlot) {
-        long dx = x.subtract(anchor.originX()).toLong();
-        long dy = y.subtract(anchor.originY()).toLong();
-        long dz = z.subtract(anchor.originZ()).toLong();
-        Interval53.Interval[] normalized = new Interval53.Interval[this.routes.length];
-        for (int route = 0; route < this.routes.length; route++) {
-            if (route == 3) {
-                // depth 的竖直频率为零，同一 (i, k) 上三个 j 同值，只算一次。
-                Interval53.Interval cached = depthCorners[depthSlot];
-                if (cached == null) {
-                    cached = routeInterval(anchor, route, x, y, z, dx, dy, dz, axes[route], scratch);
-                    depthCorners[depthSlot] = cached;
-                }
-                normalized[route] = cached;
-                continue;
-            }
-            normalized[route] = routeInterval(anchor, route, x, y, z, dx, dy, dz, axes[route], scratch);
+    private static boolean straddlesThreshold(Interval53.Interval value) {
+        return !value.whollyPositive() && !value.whollyAtOrBelow();
+    }
+
+    /** 一个角点的最终密度区间。只有 selector 覆盖到的一侧需要求值。 */
+    private Interval53.Interval corner(TileAnchor anchor, ExPrecisionCwgSectionSession session, int i, int j,
+            int k, Interval53.Interval[] depthCorners, int depthCacheSlot, int depthSlot) {
+        int slot = session.slot(i, j, k);
+        long dx = session.x(i).subtract(anchor.originX()).toLong();
+        long dy = session.y(j).subtract(anchor.originY()).toLong();
+        long dz = session.z(k).subtract(anchor.originZ()).toLong();
+        Interval53.Interval selector = this.density.selectorInterval(
+                this.routeInterval(anchor, session, 0, slot, dx, dy, dz), this.intervalOps);
+        Interval53.Interval low = this.density.usesLow(selector)
+                ? this.routeInterval(anchor, session, 1, slot, dx, dy, dz) : null;
+        Interval53.Interval high = this.density.usesHigh(selector)
+                ? this.routeInterval(anchor, session, 2, slot, dx, dy, dz) : null;
+        Interval53.Interval separable = depthCorners[depthCacheSlot];
+        if (separable == null) {
+            separable = this.density.separableInterval(
+                    this.routeInterval(anchor, session, ExPrecisionCwgSectionSession.DEPTH, depthSlot, dx, 0L, dz),
+                    this.intervalOps);
+            depthCorners[depthCacheSlot] = separable;
         }
-        Interval53.Interval remaining = this.density.remainingInterval(normalized[0], normalized[1],
-                normalized[2]);
-        Interval53.Interval separable = this.density.separableInterval(normalized[3]);
-        return this.density.combineInterval(remaining, separable, y);
+        return session.combineInterval(this.density.remainingInterval(selector, low, high, this.intervalOps),
+                separable, this.intervalOps.height(), j);
     }
 
-    /** 一路在某个角点上的归一化区间：前缀加后缀，再按原式的收尾折回。 */
-    private Interval53.Interval routeInterval(TileAnchor anchor, int route, Int1024 x, Int1024 y, Int1024 z,
-            long dx, long dy, long dz, ExPrecisionFlowProfile.Axes axes, ExPrecisionFlowNoise.Octave scratch) {
+    private Interval53.Interval routeInterval(TileAnchor anchor, ExPrecisionCwgSectionSession session,
+            int route, int slot, long dx, long dy, long dz) {
         TileAnchor.Route state = anchor.route(route);
-        int stop = anchor.start(route);
         Interval53.Interval doubled;
         if (state.polynomial() == null) {
-            // 整路未揭晓，只需原会话第一次读取的上下界。
-            Binary1280[] prefix = axes.profile(x, y, z, stop).initialBounds(null);
-            doubled = Interval53.between(prefix[0], prefix[1]);
+            doubled = session.initialBounds(route, slot);
         } else {
-            Binary1280 prefix = stop == 0 ? Binary1280.ZERO
-                    : axes.profile(x, y, z, stop).exactPrefix(this.routes[route].flow(), scratch);
+            Binary1280 prefix = session.exactPrefix(route, slot, state.start());
             doubled = Interval53.point(prefix).add(tail(state, dx, dy, dz));
         }
         doubled = doubled.add(treeRounding(doubled, state.envelope()));
-        // 乘二分之一回到参考值，再乘归一化系数、减一。
         return doubled.scale(-1).multiply(this.normalization[route]).subtract(Interval53.point(1L));
     }
 
-    /** 取该块的锚点。三张表都按本实例持有，缓存键因此不必带维度与配置身份。 */
-    private TileAnchor anchor(Int1024 tileX, Int1024 tileY, Int1024 tileZ, int size) {
-        AnchorKey key = new AnchorKey(tileX, tileY, tileZ, size);
-        TileAnchor cached = this.anchors.get(key);
-        if (cached != null) {
-            return cached;
+    /** 同一整块只构建一次。完成项按加入顺序淘汰，细锚点不占这个缓存。 */
+    private TileAnchor anchor(Int1024 tileX, Int1024 tileY, Int1024 tileZ) {
+        AnchorKey key = new AnchorKey(tileX, tileY, tileZ);
+        CompletableFuture<TileAnchor> result = this.anchors.get(key);
+        if (result != null) {
+            return result.join();
         }
-        TileAnchor built = TileAnchor.build(this.routes, tileX, tileY, tileZ, size, this::polynomial);
-        if (built == null) {
-            return null;
+        CompletableFuture<TileAnchor> loading = new CompletableFuture<>();
+        result = this.anchors.putIfAbsent(key, loading);
+        if (result != null) {
+            return result.join();
         }
-        if (this.anchors.size() >= ANCHOR_CAPACITY) {
-            this.anchors.clear();
+        try {
+            TileAnchor built = TileAnchor.build(this.routes, tileX, tileY, tileZ, TileAnchor.TILE, this::polynomial);
+            loading.complete(built);
+            this.completedAnchors.add(key);
+            while (this.anchors.size() > ANCHOR_CAPACITY) {
+                AnchorKey oldest = this.completedAnchors.poll();
+                if (oldest == null) {
+                    break;
+                }
+                this.anchors.remove(oldest);
+            }
+            return built;
+        } catch (RuntimeException | Error failure) {
+            loading.completeExceptionally(failure);
+            this.anchors.remove(key, loading);
+            throw failure;
         }
-        this.anchors.put(key, built);
-        return built;
     }
 
-    /**
-     * 取某路从某起点起的多项式。
-     *
-     * <p>
-     * 展开基底按频率位模式缓存：默认参数下 low 与 high 的频率全同，两路因此共用同一份基底，各自只保留种子导出的仿射项。
-     */
     private FrozenPolynomial polynomial(int route, int start) {
         ExPrecisionFlowNoise flow = this.routes[route].flow();
         ExPrecisionFlowNoise.Parameters parameters = flow.parameters();
         if (start >= parameters.octaves()) {
             return null;
         }
-        PolynomialKey key = new PolynomialKey(route, start);
-        FrozenPolynomial cached = this.polynomials.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        BasisKey basisKey = new BasisKey(Double.doubleToRawLongBits(parameters.frequencyX().toDouble()),
-                Double.doubleToRawLongBits(parameters.frequencyY().toDouble()),
-                Double.doubleToRawLongBits(parameters.frequencyZ().toDouble()), start, parameters.octaves());
-        FrozenPolynomial.WeightBasis basis = this.bases.get(basisKey);
-        if (basis == null) {
-            basis = FrozenPolynomial.WeightBasis.compile(parameters, start);
-            if (basis == null) {
-                return null;
-            }
-            if (this.bases.size() >= POLYNOMIAL_CAPACITY) {
-                this.bases.clear();
-            }
-            this.bases.put(basisKey, basis);
-        }
-        FrozenPolynomial built = FrozenPolynomial.compile(flow, basis);
-        if (built == null) {
-            return null;
-        }
-        if (this.polynomials.size() >= POLYNOMIAL_CAPACITY) {
-            this.polynomials.clear();
-        }
-        this.polynomials.put(key, built);
-        return built;
+        return this.polynomials.computeIfAbsent(new PolynomialKey(route, start), key -> {
+            BasisKey basisKey = new BasisKey(Double.doubleToRawLongBits(parameters.frequencyX().toDouble()),
+                    Double.doubleToRawLongBits(parameters.frequencyY().toDouble()),
+                    Double.doubleToRawLongBits(parameters.frequencyZ().toDouble()), start, parameters.octaves());
+            return this.bases.computeIfAbsent(basisKey,
+                    ignored -> Optional.ofNullable(FrozenPolynomial.WeightBasis.compile(parameters, start)))
+                    .map(basis -> FrozenPolynomial.compile(flow, basis));
+        }).orElse(null);
     }
 
     /**
@@ -402,18 +430,21 @@ final class ExPrecisionCwgMask {
     }
 
     /** 写一格的结论；两侧都判不出来就留着未决。 */
-    private static void write(boolean[] decided, boolean[] solid, int x, int y, int z, Interval53.Interval value) {
+    private static boolean write(boolean[] decided, boolean[] solid, int x, int y, int z, Interval53.Interval value) {
         int index = (x << 8) | (y << 4) | z;
         if (decided[index]) {
-            return;
+            return false;
         }
         if (value.whollyPositive()) {
             decided[index] = true;
             solid[index] = true;
+            return true;
         } else if (value.whollyAtOrBelow()) {
             decided[index] = true;
             solid[index] = false;
+            return true;
         }
+        return false;
     }
 
     private static Interval53.Interval at(Interval53.Interval[] corners, int i, int j, int k, int cornersY,

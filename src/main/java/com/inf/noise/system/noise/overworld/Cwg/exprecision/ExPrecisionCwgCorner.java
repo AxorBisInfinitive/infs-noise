@@ -2,7 +2,6 @@ package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
 import love.crysh.long2.binaries.binary1280.Binary1280;
-import love.crysh.long2.ints.Int1024;
 
 /**
  * 一个角点的证书状态：selector、low、high 三路渐进，加一路按 XZ 共享的 depth。
@@ -38,11 +37,7 @@ final class ExPrecisionCwgCorner {
 
     private final ExPrecisionCwgSimulationDensity density;
 
-    private final Int1024 x;
-
-    private final Int1024 y;
-
-    private final Int1024 z;
+    private final ExPrecisionCwgSimulationDensity.YTerms y;
 
     private final ExPrecisionFlowProgressive selector;
 
@@ -78,22 +73,16 @@ final class ExPrecisionCwgCorner {
 
     private final Binary1280[] scratch = new Binary1280[2];
 
-    ExPrecisionCwgCorner(ExPrecisionCwgSimulationDensity density, Int1024 x, Int1024 y, Int1024 z,
-            ExPrecisionFlowProgressive depth, ExPrecisionFlowProfile.Axes[] axes) {
+    ExPrecisionCwgCorner(ExPrecisionCwgSimulationDensity density, ExPrecisionCwgSimulationDensity.YTerms y,
+            ExPrecisionFlowProgressive selector, ExPrecisionFlowProgressive low, ExPrecisionFlowProgressive high,
+            ExPrecisionFlowProgressive depth, boolean sharePrelude) {
         this.density = density;
-        this.x = x;
         this.y = y;
-        this.z = z;
         this.depth = depth;
-        this.selector = new ExPrecisionFlowProgressive(density.selectorNoise(),
-                axes[0].profile(x, y, z, Integer.MAX_VALUE));
-        this.sharePrelude = axes[1] == axes[2];
-        ExPrecisionFlowProfile lowProfile = axes[1].profile(x, y, z, Integer.MAX_VALUE);
-        this.low = new ExPrecisionFlowProgressive(density.lowNoise(), lowProfile);
-        ExPrecisionFlowProfile highProfile = this.sharePrelude ? lowProfile
-                : axes[2].profile(x, y, z, Integer.MAX_VALUE);
-        this.high = new ExPrecisionFlowProgressive(density.highNoise(), highProfile);
-        this.branch = UNKNOWN;
+        this.selector = selector;
+        this.low = low;
+        this.high = high;
+        this.sharePrelude = sharePrelude;
     }
 
     /** 当前区间的上下界，写到 {@code out}。返回假表示给不出可用区间。 */
@@ -138,7 +127,8 @@ final class ExPrecisionCwgCorner {
         } else if (this.low.hasUnknown() || this.high.hasUnknown()) {
             int lowOctave = this.low.nextOctave();
             int highOctave = this.high.nextOctave();
-            if (this.sharePrelude && lowOctave >= 0 && lowOctave == highOctave) {
+            if (this.sharePrelude && lowOctave >= 0 && lowOctave == highOctave
+                    && this.low.knownTerm(lowOctave) == null && this.high.knownTerm(highOctave) == null) {
                 // 两路同一阶，前奏只算一次。
                 if (this.pairScratch == null) {
                     this.pairScratch = new ExPrecisionFlowNoise.Octave();
@@ -182,7 +172,7 @@ final class ExPrecisionCwgCorner {
             this.exactValue = this.density.combine(
                     this.density.remainingOf(this.selector::completedNormalized,
                             this.low::completedNormalized, this.high::completedNormalized),
-                    this.density.separableOf(this.depth.completedNormalized()), this.y);
+                    this.depth.completedSeparable(this.density), this.y);
         }
         return this.exactValue;
     }

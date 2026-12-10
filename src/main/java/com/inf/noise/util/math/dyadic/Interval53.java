@@ -147,6 +147,16 @@ public final class Interval53 {
         public Interval widen() {
             return Interval53.widen(this);
         }
+
+        /**
+         * 整格判定也覆盖精确采样器的插值舍入。采用比 Binary1280 的 2^-1240 余量更宽的
+         * 53 位相对松弛，门槛下限同时盖住 Binary1280 的次正规舍入。
+         */
+        public Interval widenForInterpolation() {
+            End magnitude = Interval53.max(THRESHOLD, Interval53.max(abs(this.low), abs(this.high)));
+            End slack = new End(magnitude.mantissa(), magnitude.exponent() + SLACK);
+            return this.add(new Interval(slack.negate(), slack));
+        }
     }
 
     /** 一个点的区间，两端各自向外舍入一次。 */

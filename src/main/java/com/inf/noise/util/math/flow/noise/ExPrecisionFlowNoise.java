@@ -428,6 +428,21 @@ public final class ExPrecisionFlowNoise {
         return new int[] { this.signs[base], this.signs[base + 1], this.signs[base + 2] };
     }
 
+    /** 三个梯度符号各占两位，供批求值读同一张表。 */
+    public int packedGradient(int seed, int ix, int iy, int iz) {
+        int base = farlands$hashIndex(ix, iy, iz, seed);
+        return (this.signs[base] & 3) | ((this.signs[base + 1] & 3) << 2)
+                | ((this.signs[base + 2] & 3) << 4);
+    }
+
+    /** X 层各边已按参考舍入，继续执行 Y、Z 和偏移。竖直为零时只用 x00 和 x01。 */
+    public Binary1280 finishXLayer(Binary1280 x00, Binary1280 x10, Binary1280 x01, Binary1280 x11,
+            AxisSample y, AxisSample z) {
+        Binary1280 z0 = y == null ? x00 : farlands$lerp(x00, x10, y.weight(), y.complement());
+        Binary1280 z1 = y == null ? x01 : farlands$lerp(x01, x11, y.weight(), y.complement());
+        return farlands$lerp(z0, z1, z.weight(), z.complement()).add(this.doubledOffset);
+    }
+
     /**
      * 竖直频率为零时的四角点版本。
      *

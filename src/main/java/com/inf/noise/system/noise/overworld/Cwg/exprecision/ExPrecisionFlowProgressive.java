@@ -41,6 +41,9 @@ final class ExPrecisionFlowProgressive {
     private Binary1280 highPrefix;
 
     private Binary1280 exactNormalized;
+    private Binary1280 exactSeparable;
+    private Binary1280 exactPrefixSum = Binary1280.ZERO;
+    private int exactPrefixLength;
 
     /** 与另一路共用 profile：坐标与区间半径只构造一遍。 */
     ExPrecisionFlowProgressive(ExPrecisionCwgNoise owner, ExPrecisionFlowProfile profile) {
@@ -50,13 +53,65 @@ final class ExPrecisionFlowProgressive {
     }
 
     private void initializeBounds() {
-        if (this.terms == null) {
-            this.terms = new Binary1280[this.profile.octaves()];
+        if (this.bounds == null) {
+            this.ensureTerms();
             ExPrecisionFlowProfile.SessionBounds initial = this.profile.sessionBounds();
             this.bounds = initial.radii();
             this.lowPrefix = initial.low();
             this.highPrefix = initial.high();
         }
+    }
+
+    Binary1280 knownTerm(int octave) {
+        return this.terms == null ? null : this.terms[octave];
+    }
+
+    private void ensureTerms() {
+        if (this.terms == null) {
+            this.terms = new Binary1280[this.profile.octaves()];
+        }
+    }
+
+    Binary1280 exactPrefix(int stop) {
+        if (stop == 0) {
+            return Binary1280.ZERO;
+        }
+        this.ensureTerms();
+        boolean extend = stop >= this.exactPrefixLength;
+        Binary1280 sum = extend ? this.exactPrefixSum : Binary1280.ZERO;
+        int start = extend ? this.exactPrefixLength : 0;
+        for (int octave = start; octave < stop; octave++) {
+            Binary1280 term = this.terms[octave];
+            if (term == null) {
+                term = ExPrecisionFlowProfile.weighted(this.profile.body(this.flow, octave, scratch()), octave);
+                this.terms[octave] = term;
+            }
+            sum = sum.add(term);
+        }
+        if (extend) {
+            this.exactPrefixSum = sum;
+            this.exactPrefixLength = stop;
+        }
+        return sum;
+    }
+
+    Binary1280 exactPrefixSum() {
+        return this.exactPrefixSum;
+    }
+
+    int exactPrefixLength() {
+        return this.exactPrefixLength;
+    }
+
+    void complete(Binary1280 doubledSum) {
+        this.exactNormalized = this.owner.normalize(doubledSum.multiply(HALF));
+    }
+
+    Binary1280 completedSeparable(ExPrecisionCwgSimulationDensity density) {
+        if (this.exactSeparable == null) {
+            this.exactSeparable = density.separableOf(this.completedNormalized());
+        }
+        return this.exactSeparable;
     }
 
     /** 下一个该揭晓的阶号，没有则返回 -1。 */
@@ -75,12 +130,15 @@ final class ExPrecisionFlowProgressive {
     /** 揭晓下一阶，自己算 body。 */
     void revealNext() {
         int octave = nextOctave();
-        reveal(octave, this.profile.body(this.flow, octave, scratch()));
+        Binary1280 known = this.knownTerm(octave);
+        reveal(octave, known != null ? known
+                : ExPrecisionFlowProfile.weighted(this.profile.body(this.flow, octave, scratch()), octave));
     }
 
     /** 揭晓下一阶，body 由调用方给，用于两路共用前奏。 */
     void revealNext(Binary1280 body) {
-        reveal(nextOctave(), body);
+        int octave = nextOctave();
+        reveal(octave, ExPrecisionFlowProfile.weighted(body, octave));
     }
 
     private ExPrecisionFlowNoise.Octave scratch() {
@@ -129,25 +187,23 @@ final class ExPrecisionFlowProgressive {
      */
     Binary1280 completedNormalized() {
         if (this.exactNormalized == null) {
-            Binary1280 sum = Binary1280.ZERO;
-            int firstKnown = this.profile.octaves() - this.revealed;
-            for (int octave = 0; octave < firstKnown; octave++) {
-                Binary1280 body = this.profile.body(this.flow, octave, scratch());
-                sum = sum.add(ExPrecisionFlowProfile.weighted(body, octave));
+            Binary1280 sum = this.exactPrefixSum;
+            for (int octave = this.exactPrefixLength; octave < this.profile.octaves(); octave++) {
+                Binary1280 term = this.knownTerm(octave);
+                if (term == null) {
+                    term = ExPrecisionFlowProfile.weighted(this.profile.body(this.flow, octave, scratch()), octave);
+                }
+                sum = sum.add(term);
             }
-            for (int octave = firstKnown; octave < this.profile.octaves(); octave++) {
-                sum = sum.add(this.terms[octave]);
-            }
-            this.exactNormalized = this.owner.normalize(sum.multiply(HALF));
+            this.complete(sum);
         }
         return this.exactNormalized;
     }
 
     /** 落账：乘上该阶的 {@code 2^-k} 再记，然后收缩前缀。 */
-    private void reveal(int octave, Binary1280 body) {
+    private void reveal(int octave, Binary1280 term) {
         this.initializeBounds();
-        // 与 sample 的 block * persistence 同式：persistence 逐阶乘 0.5，这里用精确的 2^-k，两者逐位相同。
-        this.terms[octave] = ExPrecisionFlowProfile.weighted(body, octave);
+        this.terms[octave] = term;
         this.lowPrefix = this.lowPrefix.add(this.bounds[octave]);
         this.highPrefix = this.highPrefix.subtract(this.bounds[octave]);
         this.revealed++;

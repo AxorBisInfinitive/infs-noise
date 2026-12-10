@@ -135,6 +135,8 @@ public final class ExPrecisionCwgSimulationDensity
      * 用户在创建世界界面把两条频率改成不同值时自动不成立，退回各自独立求值，不会算错。
      */
     private final boolean sharePrelude;
+    private final boolean certifiable;
+    private final boolean batchable;
 
     public ExPrecisionCwgSimulationDensity(ExPrecisionCwgNoise selector, ExPrecisionCwgNoise low,
             ExPrecisionCwgNoise high, ExPrecisionCwgNoise depth, double heightSource, double factorSource,
@@ -147,6 +149,12 @@ public final class ExPrecisionCwgSimulationDensity
         this.height = Binary1280.of(heightSource).multiply(this.ops.heightFactor()).add(this.ops.heightOffset());
         this.variation = Binary1280.abs(Binary1280.of(factorSource));
         this.sharePrelude = low.flow().sharesPreludeWith(high.flow());
+        this.certifiable = farlands$inProofDomain(selector) && farlands$inProofDomain(low)
+                && farlands$inProofDomain(high) && farlands$inProofDomain(depth)
+                && depth.flow().parameters().frequencyY().compareTo(Binary1280.ZERO) == 0;
+        this.batchable = finiteFrequencies(selector) && finiteFrequencies(low)
+                && finiteFrequencies(high) && finiteFrequencies(depth)
+                && (!this.sharePrelude || !low.flow().parameters().frequencyY().isZero());
     }
 
     /** 与 {@code combine(computeRemaining, computeSeparable, y)} 逐位相同。 */
@@ -232,11 +240,25 @@ public final class ExPrecisionCwgSimulationDensity
     @Override
     public ExPrecisionSectionSession openSession(Int1024 originX, Int1024 originY, Int1024 originZ,
             int cellWidth, int cellHeight) {
-        if (!farlands$inProofDomain(this.selector) || !farlands$inProofDomain(this.low)
-                || !farlands$inProofDomain(this.high) || !farlands$inProofDomain(this.depth)) {
+        if (!this.certifiable || !this.batchable) {
             return null;
         }
         return new ExPrecisionCwgSectionSession(this, originX, originY, originZ, cellWidth, cellHeight);
+    }
+
+    @Override
+    public ExPrecisionSectionSession openExactSession(Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight) {
+        if (!this.batchable) {
+            return null;
+        }
+        return new ExPrecisionCwgSectionSession(this, originX, originY, originZ, cellWidth, cellHeight);
+    }
+
+    private static boolean finiteFrequencies(ExPrecisionCwgNoise noise) {
+        ExPrecisionFlowNoise.Parameters parameters = noise.flow().parameters();
+        return parameters.frequencyX().isFinite() && parameters.frequencyY().isFinite()
+                && parameters.frequencyZ().isFinite();
     }
 
     /** 单路噪声是否落在证明域内。 */
@@ -248,8 +270,7 @@ public final class ExPrecisionCwgSimulationDensity
         if (parameters.octaves() < 1 || parameters.octaves() > 30) {
             return false;
         }
-        return parameters.frequencyX().isFinite() && parameters.frequencyY().isFinite()
-                && parameters.frequencyZ().isFinite();
+        return finiteFrequencies(noise);
     }
 
     /**
@@ -292,7 +313,17 @@ public final class ExPrecisionCwgSimulationDensity
         return this.mix(selectorValue, low.normalized(), high.normalized());
     }
 
-    private Binary1280 selectorOf(Binary1280 normalized) {
+    Binary1280 remainingFrom(Binary1280 selector, Binary1280 low, Binary1280 high) {
+        if (selector.compareTo(Binary1280.ZERO) <= 0) {
+            return this.lowOf(low);
+        }
+        if (selector.compareTo(Binary1280.ONE) >= 0) {
+            return this.highOf(high);
+        }
+        return this.mix(selector, low, high);
+    }
+
+    Binary1280 selectorOf(Binary1280 normalized) {
         return farlands$clamp(normalized.multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
                 Binary1280.ZERO, Binary1280.ONE);
     }
@@ -328,11 +359,20 @@ public final class ExPrecisionCwgSimulationDensity
      */
     @Override
     public Binary1280 combine(Binary1280 remaining, Binary1280 separable, Int1024 y) {
+        return this.combine(remaining, separable, this.yTerms(y));
+    }
+
+    record YTerms(Binary1280 volatility, Binary1280 signedY) {
+    }
+
+    YTerms yTerms(Int1024 y) {
         Binary1280 yValue = Binary1280.of(y);
         Binary1280 volatility = farlands$volatility(yValue);
-        Binary1280 sign = farlands$signum(volatility);
-        return remaining.add(separable).multiply(volatility).add(this.height)
-                .subtract(sign.multiply(yValue));
+        return new YTerms(volatility, farlands$signum(volatility).multiply(yValue));
+    }
+
+    Binary1280 combine(Binary1280 remaining, Binary1280 separable, YTerms y) {
+        return remaining.add(separable).multiply(y.volatility()).add(this.height).subtract(y.signedY());
     }
 
     /**
@@ -362,23 +402,35 @@ public final class ExPrecisionCwgSimulationDensity
 
     // ---- 区间版：供冻结多项式掩码使用，与上面三个点值方法逐句同式 ----
 
-    /** 除 depth 项以外的区间，分支顺序与 {@link #remainingOf} 一致。 */
-    Interval53.Interval remainingInterval(Interval53.Interval selector, Interval53.Interval low,
-            Interval53.Interval high) {
-        Interval53.Interval selectorValue = farlands$clampInterval(
-                selector.multiply(Interval53.spanOf(this.ops.selectorFactor()))
-                        .add(Interval53.spanOf(this.ops.selectorOffset())),
+    record IntervalOps(Interval53.Interval selectorFactor, Interval53.Interval selectorOffset,
+            Interval53.Interval lowFactor, Interval53.Interval lowOffset,
+            Interval53.Interval highFactor, Interval53.Interval highOffset,
+            Interval53.Interval depthFactor, Interval53.Interval depthOffset, Interval53.Interval height) {
+    }
+
+    IntervalOps intervalOps() {
+        return new IntervalOps(Interval53.spanOf(this.ops.selectorFactor()), Interval53.spanOf(this.ops.selectorOffset()),
+                Interval53.spanOf(this.ops.lowFactor()), Interval53.spanOf(this.ops.lowOffset()),
+                Interval53.spanOf(this.ops.highFactor()), Interval53.spanOf(this.ops.highOffset()),
+                Interval53.spanOf(this.ops.depthFactor()), Interval53.spanOf(this.ops.depthOffset()),
+                Interval53.spanOf(this.height));
+    }
+
+    Interval53.Interval selectorInterval(Interval53.Interval selector, IntervalOps intervalOps) {
+        return farlands$clampInterval(selector.multiply(intervalOps.selectorFactor()).add(intervalOps.selectorOffset()),
                 ZERO_INTERVAL, ONE_INTERVAL);
-        Interval53.Interval lowValue = low.multiply(Interval53.spanOf(this.ops.lowFactor()))
-                .add(Interval53.spanOf(this.ops.lowOffset()));
-        Interval53.Interval highValue = high.multiply(Interval53.spanOf(this.ops.highFactor()))
-                .add(Interval53.spanOf(this.ops.highOffset()));
+    }
+
+    Interval53.Interval remainingInterval(Interval53.Interval selectorValue, Interval53.Interval low,
+            Interval53.Interval high, IntervalOps intervalOps) {
         if (selectorValue.high().signum() <= 0) {
-            return lowValue;
+            return low.multiply(intervalOps.lowFactor()).add(intervalOps.lowOffset());
         }
         if (selectorValue.low().compareTo(ONE_INTERVAL.low()) >= 0) {
-            return highValue;
+            return high.multiply(intervalOps.highFactor()).add(intervalOps.highOffset());
         }
+        Interval53.Interval lowValue = low.multiply(intervalOps.lowFactor()).add(intervalOps.lowOffset());
+        Interval53.Interval highValue = high.multiply(intervalOps.highFactor()).add(intervalOps.highOffset());
         Interval53.Interval mixed = lowValue.add(selectorValue.multiply(highValue.subtract(lowValue)));
         if (selectorValue.low().signum() <= 0) {
             mixed = mixed.hull(lowValue);
@@ -389,17 +441,31 @@ public final class ExPrecisionCwgSimulationDensity
         return mixed;
     }
 
+    boolean usesLow(Interval53.Interval selector) {
+        return selector.low().compareTo(ONE_INTERVAL.low()) < 0;
+    }
+
+    boolean usesHigh(Interval53.Interval selector) {
+        return selector.high().signum() > 0;
+    }
+
+    private static final Interval53.Interval DEPTH_NEGATIVE_FACTOR = Interval53.spanOf(NEGATIVE_THREE_TENTHS);
+    private static final Interval53.Interval DEPTH_THREE = Interval53.spanOf(THREE);
+    private static final Interval53.Interval DEPTH_TWO = Interval53.point(2L);
+    private static final Interval53.Interval DEPTH_NEGATIVE_RECIPROCAL = Interval53.spanOf(NEGATIVE_DEPTH_RECIPROCAL);
+    private static final Interval53.Interval DEPTH_EIGHTH = Interval53.spanOf(EIGHTH);
+    private static final Interval53.Interval DEPTH_INTERVAL_SCALE = Interval53.spanOf(DEPTH_SCALE);
+
     /** depth 项的区间：按零分两支、钳制、分段尾部，与 {@link #separableOf} 同序。 */
-    Interval53.Interval separableInterval(Interval53.Interval normalizedDepth) {
-        Interval53.Interval value = normalizedDepth.multiply(Interval53.spanOf(this.ops.depthFactor()))
-                .add(Interval53.spanOf(this.ops.depthOffset()));
+    Interval53.Interval separableInterval(Interval53.Interval normalizedDepth, IntervalOps intervalOps) {
+        Interval53.Interval value = normalizedDepth.multiply(intervalOps.depthFactor()).add(intervalOps.depthOffset());
         Interval53.End low = value.low();
         Interval53.End high = value.high();
         Interval53.Interval negative = null;
         Interval53.Interval positive = null;
         if (low.signum() <= 0) {
             Interval53.End upper = high.signum() <= 0 ? high : Interval53.End.ZERO;
-            Interval53.End factor = Interval53.spanOf(NEGATIVE_THREE_TENTHS).low();
+            Interval53.End factor = DEPTH_NEGATIVE_FACTOR.low();
             negative = new Interval53.Interval(Interval53.multiply(upper, factor),
                     Interval53.multiply(low, factor));
         }
@@ -410,37 +476,33 @@ public final class ExPrecisionCwgSimulationDensity
         Interval53.Interval combined = negative == null ? positive
                 : positive == null ? negative : negative.hull(positive);
         combined = farlands$clampInterval(
-                combined.multiply(Interval53.spanOf(THREE)).subtract(Interval53.point(2L)), NEGATIVE_TWO_INTERVAL,
+                combined.multiply(DEPTH_THREE).subtract(DEPTH_TWO), NEGATIVE_TWO_INTERVAL,
                 ONE_INTERVAL);
         // 尾部对有序端点单调：负支乘 1/5.6，正支乘 1/8，零不动，再乘 DEPTH_SCALE。
         Interval53.Interval negativeTail = combined.low().signum() < 0
                 ? new Interval53.Interval(
-                        Interval53.multiply(combined.low(), Interval53.spanOf(NEGATIVE_DEPTH_RECIPROCAL).low()),
+                        Interval53.multiply(combined.low(), DEPTH_NEGATIVE_RECIPROCAL.low()),
                         Interval53.multiply(combined.high().signum() < 0 ? combined.high() : Interval53.End.ZERO,
-                                Interval53.spanOf(NEGATIVE_DEPTH_RECIPROCAL).high()))
+                                DEPTH_NEGATIVE_RECIPROCAL.high()))
                 : null;
         Interval53.Interval positiveTail = combined.high().signum() > 0
                 ? new Interval53.Interval(
                         Interval53.multiply(combined.low().signum() > 0 ? combined.low() : Interval53.End.ZERO,
-                                Interval53.spanOf(EIGHTH).low()),
-                        Interval53.multiply(combined.high(), Interval53.spanOf(EIGHTH).high()))
+                                DEPTH_EIGHTH.low()),
+                        Interval53.multiply(combined.high(), DEPTH_EIGHTH.high()))
                 : null;
         Interval53.Interval tail = negativeTail == null ? positiveTail
                 : positiveTail == null ? negativeTail : negativeTail.hull(positiveTail);
         if (tail == null) {
             tail = Interval53.point(Binary1280.ZERO);
         }
-        return tail.multiply(Interval53.spanOf(DEPTH_SCALE));
+        return tail.multiply(DEPTH_INTERVAL_SCALE);
     }
 
-    /** 最终密度的区间，与 {@link #combine} 同式：两对角各算一次再取包。 */
-    Interval53.Interval combineInterval(Interval53.Interval remaining, Interval53.Interval separable, Int1024 y) {
-        Binary1280 yExact = Binary1280.of(y);
-        Binary1280 volatility = farlands$volatility(yExact);
-        Binary1280 sign = farlands$signum(volatility);
-        Interval53.Interval scaled = remaining.add(separable).multiply(Interval53.spanOf(volatility))
-                .add(Interval53.spanOf(this.height));
-        return scaled.subtract(Interval53.spanOf(sign.multiply(yExact)));
+    /** 最终密度的区间，与 {@link #combine} 同式。 */
+    Interval53.Interval combineInterval(Interval53.Interval remaining, Interval53.Interval separable,
+            Interval53.Interval volatility, Interval53.Interval heightInterval, Interval53.Interval signedY) {
+        return remaining.add(separable).multiply(volatility).add(heightInterval).subtract(signedY);
     }
 
     private static Interval53.Interval farlands$clampInterval(Interval53.Interval value, Interval53.Interval min,
@@ -467,20 +529,28 @@ public final class ExPrecisionCwgSimulationDensity
     @Override
     public boolean mask(Int1024 originX, Int1024 originY, Int1024 originZ, int cellWidth, int cellHeight,
             boolean[] decided, boolean[] solid) {
-        if (!farlands$inProofDomain(this.selector) || !farlands$inProofDomain(this.low)
-                || !farlands$inProofDomain(this.high) || !farlands$inProofDomain(this.depth)) {
-            return false;
-        }
-        // 参数由用户填，界面上不校验有限性。非有限项会让区间的解码抛出，所以整段退回会话路径。
-        if (!this.farlands$allFinite()) {
+        ExPrecisionSectionSession session = this.openSession(originX, originY, originZ, cellWidth, cellHeight);
+        return session != null && this.mask(session, originX, originY, originZ, cellWidth, cellHeight, decided, solid);
+    }
+
+    @Override
+    public boolean mask(ExPrecisionSectionSession session, Int1024 originX, Int1024 originY, Int1024 originZ,
+            int cellWidth, int cellHeight, boolean[] decided, boolean[] solid) {
+        if (!this.certifiable || !(session instanceof ExPrecisionCwgSectionSession cwg)
+                || !this.farlands$allFinite()) {
             return false;
         }
         ExPrecisionCwgMask current = this.mask;
         if (current == null) {
-            current = new ExPrecisionCwgMask(this);
-            this.mask = current;
+            synchronized (this) {
+                current = this.mask;
+                if (current == null) {
+                    current = new ExPrecisionCwgMask(this);
+                    this.mask = current;
+                }
+            }
         }
-        return current.mask(originX, originY, originZ, cellWidth, cellHeight, decided, solid);
+        return current.mask(cwg, originX, originY, originZ, cellWidth, cellHeight, decided, solid);
     }
 
     /**

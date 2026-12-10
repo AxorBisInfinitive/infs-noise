@@ -76,8 +76,8 @@ final class ExPrecisionFlowProfile {
         ExPrecisionFlowProfile profile(Int1024 x, Int1024 y, Int1024 z, int stop) {
             Axis axisX = this.xs.computeIfAbsent(x, coordinate ->
                     new Axis(coordinate, this.parameters.frequencyX(), this.frequencyBits.x(), this.parameters));
-            Axis axisY = this.ys.computeIfAbsent(this.zeroVertical ? Int1024.ZERO : y, coordinate ->
-                    new Axis(coordinate, this.zeroVertical ? ZERO : this.parameters.frequencyY(),
+            Axis axisY = this.ys.computeIfAbsent(this.withoutVertical ? Int1024.ZERO : y, coordinate ->
+                    new Axis(coordinate, this.parameters.frequencyY(),
                             this.frequencyBits.y(), this.parameters));
             Axis axisZ = this.zs.computeIfAbsent(z, coordinate ->
                     new Axis(coordinate, this.parameters.frequencyZ(), this.frequencyBits.z(), this.parameters));
@@ -89,14 +89,17 @@ final class ExPrecisionFlowProfile {
     private static final class Axis {
 
         private final Binary1280 lacunarity;
+        private final boolean fold;
         private final Binary1280[] scaled;
         private final int bits;
         private int lastScaled;
         private AxisSample[] samples;
+        private Binary1280[] folded;
 
         Axis(Int1024 coordinate, Binary1280 frequency, int frequencyBits,
                 ExPrecisionFlowNoise.Parameters parameters) {
             this.lacunarity = parameters.lacunarity();
+            this.fold = parameters.foldCoordinates();
             this.scaled = new Binary1280[parameters.octaves()];
             this.scaled[0] = Binary1280.of(coordinate).multiply(frequency);
             this.bits = farlands$coordinateBits(coordinate) + frequencyBits;
@@ -121,10 +124,25 @@ final class ExPrecisionFlowProfile {
             }
             AxisSample sample = this.samples[octave];
             if (sample == null) {
-                sample = ExPrecisionFlowNoise.prepareAxis(this.scaled(octave));
+                sample = ExPrecisionFlowNoise.prepareAxis(this.coordinate(octave));
                 this.samples[octave] = sample;
             }
             return sample;
+        }
+
+        Binary1280 coordinate(int octave) {
+            if (!this.fold) {
+                return this.scaled(octave);
+            }
+            if (this.folded == null) {
+                this.folded = new Binary1280[this.scaled.length];
+            }
+            Binary1280 value = this.folded[octave];
+            if (value == null) {
+                value = ExPrecisionFlowNoise.fold(this.scaled(octave));
+                this.folded[octave] = value;
+            }
+            return value;
         }
     }
 
@@ -187,14 +205,17 @@ final class ExPrecisionFlowProfile {
         return new Binary1280[] { low, high };
     }
 
-    Binary1280 exactPrefix(ExPrecisionFlowNoise flow, ExPrecisionFlowNoise.Octave scratch) {
-        // 原渐进状态按降序算各项，随后按升序累加。直接升序计算保留累加的舍入顺序。
-        Binary1280 sum = ZERO;
-        for (int octave = 0; octave < this.octaves; octave++) {
-            sum = sum.add(weighted(this.body(flow, octave, scratch), octave));
-        }
-        return sum;
-    }
+    AxisSample xSample(int octave) { return this.x.sample(octave); }
+
+    AxisSample ySample(int octave) { return this.withoutVertical ? null : this.y.sample(octave); }
+
+    AxisSample zSample(int octave) { return this.z.sample(octave); }
+
+    Binary1280 xCoordinate(int octave) { return this.x.coordinate(octave); }
+
+    Binary1280 yCoordinate(int octave) { return this.withoutVertical ? ZERO : this.y.coordinate(octave); }
+
+    Binary1280 zCoordinate(int octave) { return this.z.coordinate(octave); }
 
     static Binary1280 weighted(Binary1280 body, int octave) {
         return body.multiply(Binary1280.scalb(ONE, -(long) octave));
