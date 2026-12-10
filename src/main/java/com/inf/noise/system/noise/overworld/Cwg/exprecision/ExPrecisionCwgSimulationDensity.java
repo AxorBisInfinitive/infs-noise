@@ -2,16 +2,13 @@ package com.inf.noise.system.noise.overworld.Cwg.exprecision;
 
 import com.inf.farlands.simulation.int1024.noise.Density;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionMaskDensity;
-import com.inf.farlands.simulation.int1024.noise.ExPrecisionRemainingBatch;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionDensity;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSectionSession;
 import com.inf.farlands.simulation.int1024.noise.ExPrecisionSeparableDensity;
-import com.inf.farlands.simulation.int1024.util.SectionBox;
 import com.inf.noise.system.noise.overworld.Cwg.CwgDensity;
 import com.inf.noise.util.math.dyadic.Interval53;
 import com.inf.noise.util.math.flow.noise.ExPrecisionFlowNoise;
 import love.crysh.long2.binaries.binary1280.Binary1280;
-import love.crysh.long2.binaries.binary1280.Binary1280Dyadic;
 import love.crysh.long2.ints.Int1024;
 
 /**
@@ -43,29 +40,8 @@ import love.crysh.long2.ints.Int1024;
  * <p>
  * 无状态：字段构造后只读，实例被多个填充任务共享。
  */
-public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparableDensity,
-        ExPrecisionSectionDensity, ExPrecisionMaskDensity, ExPrecisionRemainingBatch {
-
-    /**
-     * 一路噪声的批求值判据：是否可用，以及公共网格指数。
-     *
-     * <p>
-     * {@code usable} 由 {@code H + 3 - q <= 1252} 推出。判据只依赖参数，所以在构造时算一次；任何一路不过，整段退回
-     * 逐角点求值，不做部分降级。
-     */
-    record BatchPlan(boolean usable, int q) {
-
-        static final BatchPlan UNUSABLE = new BatchPlan(false, 0);
-    }
-
-    /** selector 的判据。 */
-    private final BatchPlan selectorPlan;
-
-    /** low 的判据。 */
-    private final BatchPlan lowPlan;
-
-    /** high 的判据。 */
-    private final BatchPlan highPlan;
+public final class ExPrecisionCwgSimulationDensity
+        implements ExPrecisionSeparableDensity, ExPrecisionSectionDensity, ExPrecisionMaskDensity {
 
     /** 冻结多项式的掩码入口。首次取用时建，缓存在密度实例上，按世界配置长活。 */
     private volatile ExPrecisionCwgMask mask;
@@ -113,12 +89,6 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
 
     /** depth 项可能取到的最大值，{@code 1 / 8 * scale} 再向外补。 */
     private static final Binary1280 DEPTH_MAX = Binary1280.ONE.divide(EIGHT).multiply(DEPTH_SCALE).add(DEPTH_PAD);
-
-    /** 批求值要求的每阶振幅乘数。批里用 {@code 2^-k} 代替逐阶乘它，只在恰为 0.5 时逐位相同。 */
-    private static final Binary1280 PERSISTENCE = Binary1280.of(0.5);
-
-    /** 批求值要求的每阶频率乘数。不是 2 时缩放坐标的网格会变细，公共网格指数的推导失效。 */
-    private static final Binary1280 LACUNARITY = Binary1280.of(2.0);
 
     /** 与 double 版的 {@code minValue}/{@code maxValue} 同值，避免桥接处变成无穷。 */
     private static final Binary1280 BOUND = Binary1280.of(1.0E300);
@@ -177,87 +147,6 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
         this.height = Binary1280.of(heightSource).multiply(this.ops.heightFactor()).add(this.ops.heightOffset());
         this.variation = Binary1280.abs(Binary1280.of(factorSource));
         this.sharePrelude = low.flow().sharesPreludeWith(high.flow());
-        this.selectorPlan = farlands$planOf(selector);
-        this.lowPlan = farlands$planOf(low);
-        this.highPlan = farlands$planOf(high);
-    }
-
-    /**
-     * 该路能否走批求值，以及它的公共网格指数。
-     *
-     * <p>
-     * 判据链：折叠关闭、阶数在 1 到 30、{@code persistence} 为 0.5、{@code lacunarity} 为 2、三轴频率都是正的有限值、
-     * 网格指数不为正，最后 {@code H + 3 - q <= 1252}。{@code H} 取 {@code 1024 + ceil(log2|f|) + (n - 1)}，那是
-     * {@code |F|} 的指数上界；{@code ceil(log2|f|)} 用「网格指数加尾数位长」保守取，取大了只会让判据更严。
-     *
-     * <p>
-     * {@code persistence} 与 {@code lacunarity} 是必要条件而不是保守项：批里用 {@code 2^-k} 代替逐阶乘
-     * {@code persistence}，两者逐位相同只在它恰为 0.5 时成立；{@code lacunarity} 不是 2 时缩放坐标的网格会变细，
-     * {@code q} 的推导失效。
-     */
-    private static BatchPlan farlands$planOf(ExPrecisionCwgNoise noise) {
-        ExPrecisionFlowNoise.Parameters parameters = noise.flow().parameters();
-        if (parameters.foldCoordinates()) {
-            return BatchPlan.UNUSABLE;
-        }
-        if (parameters.octaves() < 1 || parameters.octaves() > 30) {
-            return BatchPlan.UNUSABLE;
-        }
-        if (parameters.persistence().compareTo(PERSISTENCE) != 0
-                || parameters.lacunarity().compareTo(LACUNARITY) != 0) {
-            return BatchPlan.UNUSABLE;
-        }
-        Binary1280[] frequencies = { parameters.frequencyX(), parameters.frequencyY(), parameters.frequencyZ() };
-        long grid = 0L;
-        long highest = 0L;
-        for (int axis = 0; axis < frequencies.length; axis++) {
-            Binary1280 frequency = frequencies[axis];
-            if (!frequency.isFinite() || frequency.isZero()) {
-                return BatchPlan.UNUSABLE;
-            }
-            long quantum = frequency.scaleExponent();
-            long ceiling = quantum + farlands$bitLengthOf(frequency);
-            long extent = 1024L + ceiling + (parameters.octaves() - 1L);
-            if (axis == 0 || quantum < grid) {
-                grid = quantum;
-            }
-            if (axis == 0 || extent > highest) {
-                highest = extent;
-            }
-        }
-        if (grid > 0L) {
-            return BatchPlan.UNUSABLE;
-        }
-        if (highest + 3L - grid > 1252L) {
-            return BatchPlan.UNUSABLE;
-        }
-        return new BatchPlan(true, (int) grid);
-    }
-
-    /** 该值的幅值位长。 */
-    private static long farlands$bitLengthOf(Binary1280 value) {
-        long[] magnitude = Binary1280Dyadic.magnitude(value);
-        for (int index = magnitude.length - 1; index >= 0; index--) {
-            if (magnitude[index] != 0L) {
-                return (long) index * 64L + (64L - Long.numberOfLeadingZeros(magnitude[index]));
-            }
-        }
-        return 0L;
-    }
-
-    /** selector 的批求值判据。 */
-    BatchPlan selectorPlan() {
-        return this.selectorPlan;
-    }
-
-    /** low 的批求值判据。 */
-    BatchPlan lowPlan() {
-        return this.lowPlan;
-    }
-
-    /** high 的批求值判据。 */
-    BatchPlan highPlan() {
-        return this.highPlan;
     }
 
     /** 与 {@code combine(computeRemaining, computeSeparable, y)} 逐位相同。 */
@@ -372,46 +261,17 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
     @Override
     public Binary1280 computeRemaining(Int1024 x, Int1024 y, Int1024 z) {
         Binary1280 selectorValue = this.selectorOf(this.selector.normalized(x, y, z));
-        switch (this.branch(selectorValue)) {
-            case LOW:
-                return this.lowOf(this.normalizedSide(this.low, x, y, z));
-            case HIGH:
-                return this.highOf(this.normalizedSide(this.high, x, y, z));
-            default:
-                break;
+        if (selectorValue.compareTo(Binary1280.ZERO) <= 0) {
+            return this.lowOf(this.normalizedSide(this.low, x, y, z));
+        }
+        if (selectorValue.compareTo(Binary1280.ONE) >= 0) {
+            return this.highOf(this.normalizedSide(this.high, x, y, z));
         }
         if (this.sharePrelude) {
             Binary1280[] pair = ExPrecisionFlowNoise.sampleShared(this.low.flow(), this.high.flow(), x, y, z);
             return this.mix(selectorValue, this.low.normalize(pair[0]), this.high.normalize(pair[1]));
         }
         return this.mix(selectorValue, this.low.normalized(x, y, z), this.high.normalized(x, y, z));
-    }
-
-    /** selector 落点决定的三个分支。 */
-    enum Branch {
-
-        /** selector 钳到 0，只剩 low。 */
-        LOW,
-
-        /** selector 钳到 1，只剩 high。 */
-        HIGH,
-
-        /** 落在内区，两路都要。 */
-        INTERIOR
-    }
-
-    /**
-     * 三分支的判据。
-     *
-     * <p>
-     * 单点求值与批求值共用这一处。两处各写一份比较也能对，但边界相等的那种输入迟早会在其中一处写反，症状是一整段
-     * 材料的正负互换。
-     */
-    Branch branch(Binary1280 clampedSelector) {
-        if (clampedSelector.compareTo(Binary1280.ZERO) <= 0) {
-            return Branch.LOW;
-        }
-        return clampedSelector.compareTo(Binary1280.ONE) >= 0 ? Branch.HIGH : Branch.INTERIOR;
     }
 
     private Binary1280 normalizedSide(ExPrecisionCwgNoise side, Int1024 x, Int1024 y, Int1024 z) {
@@ -421,44 +281,18 @@ public final class ExPrecisionCwgSimulationDensity implements ExPrecisionSeparab
         return side.normalized(x, y, z);
     }
 
-    /**
-     * 按已钳制的 selector 合成 remaining。
-     *
-     * <p>
-     * 批求值先把三路归一化值算好，再从这里收口；单点求值经 {@link #remainingOf(NormalizedSource,
-     * NormalizedSource, NormalizedSource)} 转到同一处。{@code clampedSelector} 同时是分支判据与内区混合的位置参数。
-     */
-    Binary1280 remainingOf(Binary1280 clampedSelector, NormalizedSource low, NormalizedSource high) {
-        switch (this.branch(clampedSelector)) {
-            case LOW:
-                return this.lowOf(low.normalized());
-            case HIGH:
-                return this.highOf(high.normalized());
-            default:
-                return this.mix(clampedSelector, low.normalized(), high.normalized());
-        }
-    }
-
     Binary1280 remainingOf(NormalizedSource selector, NormalizedSource low, NormalizedSource high) {
-        return this.remainingOf(this.selectorOf(selector.normalized()), low, high);
-    }
-
-    /**
-     * 一段的全部 remaining，走 X 层乘积复用。
-     *
-     * <p>
-     * 只在三路判据都通过时接管，否则返回 {@code null} 让采样器走逐角点求值。返回值的槽位与采样器同一套：
-     * {@code (i * cornersY + j) * cornersZ + k}。
-     */
-    @Override
-    public Binary1280[] remainingBatch(SectionBox box, int cellWidth, int cellHeight) {
-        if (!this.selectorPlan.usable() || !this.lowPlan.usable() || !this.highPlan.usable()) {
-            return null;
+        Binary1280 selectorValue = this.selectorOf(selector.normalized());
+        if (selectorValue.compareTo(Binary1280.ZERO) <= 0) {
+            return this.lowOf(low.normalized());
         }
-        return new ExPrecisionCwgRemainingBatch(this, box, cellWidth, cellHeight).run();
+        if (selectorValue.compareTo(Binary1280.ONE) >= 0) {
+            return this.highOf(high.normalized());
+        }
+        return this.mix(selectorValue, low.normalized(), high.normalized());
     }
 
-    Binary1280 selectorOf(Binary1280 normalized) {
+    private Binary1280 selectorOf(Binary1280 normalized) {
         return farlands$clamp(normalized.multiply(this.ops.selectorFactor()).add(this.ops.selectorOffset()),
                 Binary1280.ZERO, Binary1280.ONE);
     }

@@ -73,33 +73,20 @@ final class ExPrecisionFlowProfile {
                     new Axes(density.depthNoise()) };
         }
 
-        /** X 轴的缓存条目。同一坐标只有一份，跨阶共用。 */
-        Axis xAxis(Int1024 x) {
-            return this.xs.computeIfAbsent(x, coordinate ->
+        ExPrecisionFlowProfile profile(Int1024 x, Int1024 y, Int1024 z, int stop) {
+            Axis axisX = this.xs.computeIfAbsent(x, coordinate ->
                     new Axis(coordinate, this.parameters.frequencyX(), this.frequencyBits.x(), this.parameters));
-        }
-
-        /** Y 轴的缓存条目。竖直频率为零时全部落在零坐标上，与 {@link #profile} 同一判据。 */
-        Axis yAxis(Int1024 y) {
-            return this.ys.computeIfAbsent(this.zeroVertical ? Int1024.ZERO : y, coordinate ->
+            Axis axisY = this.ys.computeIfAbsent(this.zeroVertical ? Int1024.ZERO : y, coordinate ->
                     new Axis(coordinate, this.zeroVertical ? ZERO : this.parameters.frequencyY(),
                             this.frequencyBits.y(), this.parameters));
-        }
-
-        /** Z 轴的缓存条目。 */
-        Axis zAxis(Int1024 z) {
-            return this.zs.computeIfAbsent(z, coordinate ->
+            Axis axisZ = this.zs.computeIfAbsent(z, coordinate ->
                     new Axis(coordinate, this.parameters.frequencyZ(), this.frequencyBits.z(), this.parameters));
-        }
-
-        ExPrecisionFlowProfile profile(Int1024 x, Int1024 y, Int1024 z, int stop) {
-            return new ExPrecisionFlowProfile(this.xAxis(x), this.yAxis(y), this.zAxis(z),
-                    Math.min(stop, this.parameters.octaves()), this.zeroVertical, this.withoutVertical);
+            return new ExPrecisionFlowProfile(axisX, axisY, axisZ, Math.min(stop, this.parameters.octaves()),
+                    this.zeroVertical, this.withoutVertical);
         }
     }
 
-    /** 一轴的前奏：每阶的缩放坐标与格点样本。批求值按坐标取它，因此不能是私有类。 */
-    static final class Axis {
+    private static final class Axis {
 
         private final Binary1280 lacunarity;
         private final Binary1280[] scaled;
@@ -115,12 +102,7 @@ final class ExPrecisionFlowProfile {
             this.bits = farlands$coordinateBits(coordinate) + frequencyBits;
         }
 
-        /**
-         * 该阶的缩放坐标。
-         *
-         * <p>批求值要按坐标建乘积，因此必须拿得到 {@code F} 本身；{@link AxisSample} 只带两个偏移，没有它。
-         */
-        Binary1280 scaled(int octave) {
+        private Binary1280 scaled(int octave) {
             while (this.lastScaled < octave) {
                 int next = this.lastScaled + 1;
                 this.scaled[next] = this.scaled[this.lastScaled].multiply(this.lacunarity);
