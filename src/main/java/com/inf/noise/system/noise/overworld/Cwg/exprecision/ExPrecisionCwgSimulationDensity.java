@@ -479,11 +479,13 @@ public final class ExPrecisionCwgSimulationDensity
                 combined.multiply(DEPTH_THREE).subtract(DEPTH_TWO), NEGATIVE_TWO_INTERVAL,
                 ONE_INTERVAL);
         // 尾部对有序端点单调：负支乘 1/5.6，正支乘 1/8，零不动，再乘 DEPTH_SCALE。
+        // 负支的被乘数是负数而乘数是正区间，端点要交叉配对：下界配乘数的上端，上界配它的下端。同向配对只在被乘数为正
+        // 时成立，用在这里两头都偏窄，只靠后面那一次 multiply 的 2^-40 外扩兜底。账能抵平不等于算式对。
         Interval53.Interval negativeTail = combined.low().signum() < 0
                 ? new Interval53.Interval(
-                        Interval53.multiply(combined.low(), DEPTH_NEGATIVE_RECIPROCAL.low()),
+                        Interval53.multiply(combined.low(), DEPTH_NEGATIVE_RECIPROCAL.high()),
                         Interval53.multiply(combined.high().signum() < 0 ? combined.high() : Interval53.End.ZERO,
-                                DEPTH_NEGATIVE_RECIPROCAL.high()))
+                                DEPTH_NEGATIVE_RECIPROCAL.low()))
                 : null;
         Interval53.Interval positiveTail = combined.high().signum() > 0
                 ? new Interval53.Interval(
